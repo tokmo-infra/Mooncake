@@ -1016,6 +1016,7 @@ class BucketStorageBackend : public StorageBackendInterface {
         std::vector<std::string> skipped_keys;
         int64_t evicted_size = 0;
         int64_t write_size = 0;
+        uint64_t physical_write_size = 0;
     };
 
     /**
@@ -1027,7 +1028,8 @@ class BucketStorageBackend : public StorageBackendInterface {
      * @return PendingEviction with all keys and bucket metadata removed.
      */
     tl::expected<PendingEviction, ErrorCode> PrepareEviction(
-        int64_t required_size, const std::vector<std::string>& write_keys = {});
+        int64_t required_size, const std::vector<std::string>& write_keys = {},
+        uint64_t physical_write_size = 0);
 
     void RestorePreparedEviction(PendingEviction&& pending);
 
@@ -1056,15 +1058,25 @@ class BucketStorageBackend : public StorageBackendInterface {
      * This is ground truth — the same block-based accounting kubelet uses for
      * emptyDir sizeLimit — so it captures bucket files that linger after their
      * objects are logically evicted (which the in-memory total_size_ misses).
-     * Result is cached for bucket_backend_config_.disk_scan_cache_ms to bound
-     * the scan cost regardless of offload rate. Caller must hold mutex_.
+     * Refreshes the cache WITHOUT holding the metadata mutex. Only scanners
+     * serialize with one another; reads can proceed throughout the scan.
+     * Writes in flight at scan start and writes admitted during/after it are
+     * conservatively added until the next scan, so moving the scan outside
+     * mutex_ cannot let concurrent writes bypass the physical cap.
      */
-    int64_t ActualDiskBytesUsedLocked() const;
+    tl::expected<void, ErrorCode> RefreshDiskBytesUsed();
 
-    // Cached result of ActualDiskBytesUsedLocked() and when it was taken.
-    mutable int64_t cached_disk_bytes_ GUARDED_BY(mutex_) = -1;
-    mutable std::chrono::steady_clock::time_point cached_disk_bytes_at_
+    // Lock order: disk_scan_mutex_, then mutex_. Never acquire the former
+    // while holding the latter (in particular, not from the read path).
+    Mutex disk_scan_mutex_;
+    int64_t cached_disk_bytes_ GUARDED_BY(mutex_) = -1;
+    std::chrono::steady_clock::time_point cached_disk_bytes_at_
         GUARDED_BY(mutex_);
+    // Monotonic write reservations, not logical live-object bytes. Failed or
+    // duplicate writes may temporarily overcount, corrected by the next scan.
+    uint64_t physical_write_bytes_ GUARDED_BY(mutex_) = 0;
+    uint64_t cached_physical_write_bytes_ GUARDED_BY(mutex_) = 0;
+    uint64_t pending_physical_write_bytes_ GUARDED_BY(mutex_) = 0;
 
     /**
      * @brief Phase 2 of eviction: delete persisted metadata for each evicted
@@ -1100,8 +1112,15 @@ class BucketStorageBackend : public StorageBackendInterface {
         test_datasync_failure_.store(enabled, std::memory_order_relaxed);
     }
 
+    // Install before starting concurrent operations. The hook runs after the
+    // accounting snapshot and before directory enumeration, outside mutex_.
+    void SetPhysicalDiskScanHookForTest(std::function<void()> hook) {
+        physical_disk_scan_hook_ = std::move(hook);
+    }
+
    private:
     std::atomic<bool> test_datasync_failure_{false};
+    std::function<void()> physical_disk_scan_hook_;
     // Alignment helper functions for O_DIRECT I/O
     static constexpr size_t kDirectIOAlignment = 4096;
 

@@ -936,17 +936,28 @@ RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
 }
 
 RealClient::~RealClient() {
-    if (offload_rpc_server_) {
-        offload_rpc_server_->stop();
-        offload_rpc_server_.reset();
-    }
     // Ensure resources are cleaned even if not explicitly closed
-    stop_http_server();
     // A destructor cannot propagate errors, but a teardown failure (e.g.
     // unconfirmed NoF cleanup) must still leave a trace.
     if (!tearDownAll_internal()) {
         LOG(ERROR) << "RealClient teardown completed with cleanup failures; "
                       "some buffers must stay mapped until process exit";
+    }
+}
+
+RealClient::OffloadRpcGuard::OffloadRpcGuard(RealClient &client) {
+    std::lock_guard<std::mutex> lock(client.offload_rpc_mutex_);
+    if (!client.closed_.load(std::memory_order_acquire)) {
+        ++client.offload_rpcs_in_flight_;
+        owner_ = &client;
+    }
+}
+
+RealClient::OffloadRpcGuard::~OffloadRpcGuard() {
+    if (!owner_) return;
+    std::lock_guard<std::mutex> lock(owner_->offload_rpc_mutex_);
+    if (--owner_->offload_rpcs_in_flight_ == 0) {
+        owner_->offload_rpc_cv_.notify_all();
     }
 }
 
@@ -1920,6 +1931,20 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         return {};
     }
 
+    // closed_ rejects new offload work. coro_rpc::stop() does not join work
+    // suspended on coro_io's blocking pool, so drain it while the RPC executor
+    // and Client are still alive. Handlers return to that executor before
+    // releasing their guards; stop() then also joins their response callbacks.
+    {
+        std::unique_lock<std::mutex> lock(offload_rpc_mutex_);
+        offload_rpc_cv_.wait(lock,
+                             [this] { return offload_rpcs_in_flight_ == 0; });
+    }
+    if (offload_rpc_server_) {
+        offload_rpc_server_->stop();
+        offload_rpc_server_.reset();
+    }
+
     // Drain the prefetch pool before any resource release below. Pool jobs
     // capture shared_ptrs locked at submission, so a job blocked on its
     // metadata RPC keeps Client alive past client_.reset(); segment memory
@@ -1933,16 +1958,13 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     stop_dummy_client_monitor();
     stop_http_server();
 
+    // FileStorage owns offload workers and a Client reference. Stop those
+    // workers while the registered segments and their backing memory exist.
+    file_storage_.reset();
+
     ErrorCode cleanup_error = ErrorCode::OK;
     if (client_) {
         if (!egm_segment_ptrs_.empty()) {
-            // Callers must quiesce in-flight requests before close. FileStorage
-            // owns a Client reference and workers that access segments.
-            if (offload_rpc_server_) {
-                offload_rpc_server_->stop();
-                offload_rpc_server_.reset();
-            }
-            file_storage_.reset();
             for (auto it = egm_segment_ptrs_.rbegin();
                  it != egm_segment_ptrs_.rend(); ++it) {
                 auto &owner = *it;
@@ -9092,6 +9114,13 @@ tl::expected<QueryTaskResponse, ErrorCode> RealClient::query_task(
 async_simple::coro::Lazy<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
 RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
                                      const std::vector<int64_t> &sizes) {
+    OffloadRpcGuard guard(*this);
+    if (!guard) {
+        co_return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    if (!file_storage_ || !client_) {
+        co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
     // Run SSD I/O on a dedicated thread pool so the coro_rpc IO thread is
     // free to handle ping and other RPCs. Same heap-owned state pattern as
     // batch_get_into_dummy_helper: the lambda captures only a raw pointer.
@@ -9107,6 +9136,13 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
     auto *s = state.get();
     auto try_result = co_await coro_io::post(
         [s]() { return s->file_storage->BatchGet(s->keys, s->sizes); });
+    // post resumes on the blocking pool. Return to the RPC executor before
+    // releasing guard, including when the disk operation threw an exception.
+    // Otherwise close could destroy that executor before the RPC response
+    // continuation schedules its send operation.
+    if (co_await async_simple::CurrentExecutor{}) {
+        co_await async_simple::coro::Yield{};
+    }
     auto result = try_result.value();
     if (!result) {
         LOG(ERROR) << "Batch get offload object failed,err_code = "
@@ -9120,6 +9156,8 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
 }
 
 bool RealClient::release_offload_buffer(uint64_t batch_id) {
+    OffloadRpcGuard guard(*this);
+    if (!guard) return false;
     if (!file_storage_) {
         LOG(WARNING)
             << "release_offload_buffer called but file_storage_ is null";
@@ -9131,6 +9169,8 @@ bool RealClient::release_offload_buffer(uint64_t batch_id) {
 bool RealClient::prefetch_offload_object(const std::vector<std::string> &keys,
                                          const std::vector<int64_t> &sizes,
                                          const std::string &tenant_id) {
+    OffloadRpcGuard guard(*this);
+    if (!guard) return false;
     if (!enable_ssd_prefetch_ || !prefetcher_ || !file_storage_) {
         VLOG(1) << "prefetch_offload_object called but SSD prefetch is "
                    "disabled or SSD offload is not set up";
@@ -9154,6 +9194,10 @@ bool RealClient::prefetch_offload_object(const std::vector<std::string> &keys,
 
 async_simple::coro::Lazy<tl::expected<VerifyDiskReplicaResponse, ErrorCode>>
 RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
+    OffloadRpcGuard guard(*this);
+    if (!guard) {
+        co_return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     if (!file_storage_) {
         LOG(ERROR) << "verify_disk_replica called but file_storage_ is null";
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
@@ -9289,6 +9333,10 @@ RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
         }
         return states;
     });
+    // Keep the RPC executor alive until its response continuation can run.
+    if (co_await async_simple::CurrentExecutor{}) {
+        co_await async_simple::coro::Yield{};
+    }
     co_return VerifyDiskReplicaResponse(std::move(try_result.value()));
 }
 

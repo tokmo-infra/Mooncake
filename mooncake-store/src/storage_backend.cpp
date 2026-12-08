@@ -1600,7 +1600,18 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
     // Phase 1: eviction — remove oldest buckets from metadata maps to make
     // room. Must notify master BEFORE deleting files (Phase 2).
     const int64_t required_size = bucket->data_size + bucket->meta_size;
-    auto prepare_result = PrepareEviction(required_size, bucket->keys);
+    uint64_t physical_write_size = 0;
+    if (bucket_backend_config_.max_physical_bytes > 0) {
+        // meta_size is only filled by StoreBucketMetadata, after admission.
+        // Reserve both files, including their filesystem block rounding.
+        std::string metadata_bytes;
+        struct_pb::to_pb(*bucket, metadata_bytes);
+        physical_write_size =
+            align_up(bucket->data_size, kDirectIOAlignment) +
+            align_up(metadata_bytes.size(), kDirectIOAlignment);
+    }
+    auto prepare_result =
+        PrepareEviction(required_size, bucket->keys, physical_write_size);
     if (!prepare_result) {
         return tl::make_unexpected(prepare_result.error());
     }
@@ -2838,15 +2849,23 @@ BucketStorageBackend::SelectEvictionCandidate() {
     }
 }
 
-int64_t BucketStorageBackend::ActualDiskBytesUsedLocked() const {
+tl::expected<void, ErrorCode> BucketStorageBackend::RefreshDiskBytesUsed() {
     namespace fs = std::filesystem;
-    auto now = std::chrono::steady_clock::now();
-    if (cached_disk_bytes_ >= 0 &&
-        now - cached_disk_bytes_at_ <
-            std::chrono::milliseconds(
-                bucket_backend_config_.disk_scan_cache_ms)) {
-        return cached_disk_bytes_;
+    MutexLocker scan_lock(&disk_scan_mutex_);
+    uint64_t writes_at_start;
+    uint64_t pending_at_start;
+    {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        if (cached_disk_bytes_ >= 0 &&
+            std::chrono::steady_clock::now() - cached_disk_bytes_at_ <
+                std::chrono::milliseconds(
+                    bucket_backend_config_.disk_scan_cache_ms)) {
+            return {};
+        }
+        writes_at_start = physical_write_bytes_;
+        pending_at_start = pending_physical_write_bytes_;
     }
+    if (physical_disk_scan_hook_) physical_disk_scan_hook_();
     int64_t total = 0;
     std::error_code ec;
     // Recursive scan: matches Init()'s recursive_directory_iterator and the
@@ -2855,13 +2874,11 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked() const {
     fs::recursive_directory_iterator it(storage_path_, ec), end;
     if (ec) {
         // Cannot even open storage_path_. This is a hard safety cap, so fail
-        // CLOSED: report the cap as reached so eviction/rejection engages
-        // instead of letting the disk overflow, and do NOT cache the result
-        // (next call re-scans once the directory is readable again).
+        // CLOSED: refuse this admission and do not cache a partial result.
         LOG(WARNING) << "[Bucket] physcap disk scan could not open "
                      << storage_path_ << ": " << ec.message()
                      << ", failing closed";
-        return bucket_backend_config_.max_physical_bytes;
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     }
     for (; it != end; it.increment(ec)) {
         if (ec) {
@@ -2871,26 +2888,51 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked() const {
             LOG(WARNING) << "[Bucket] physcap disk scan error under "
                          << storage_path_ << ": " << ec.message()
                          << ", failing closed";
-            return bucket_backend_config_.max_physical_bytes;
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
         }
         struct stat st;
         // st_blocks counts 512-byte blocks actually allocated on disk — the
         // same basis as du / kubelet's emptyDir accounting (handles block
-        // rounding; ignores apparent size). A per-entry stat failure (e.g. a
-        // file concurrently deleted during eviction) is skipped best-effort:
-        // that only under-counts by ~one file and avoids spurious fail-closed.
+        // rounding; ignores apparent size). Concurrent deletion is harmless;
+        // other stat errors must not publish an understated physical usage.
         if (::stat(it->path().c_str(), &st) == 0) {
             total += static_cast<int64_t>(st.st_blocks) * 512;
+        } else if (errno != ENOENT) {
+            LOG(WARNING) << "[Bucket] physcap stat failed for " << it->path()
+                         << ", errno=" << errno << ", failing closed";
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
         }
     }
-    cached_disk_bytes_ = total;
-    cached_disk_bytes_at_ = now;
-    return total;
+    if (ec) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    {
+        SharedMutexLocker lock(&mutex_);
+        // A scan can miss files still being written or created after its
+        // iterator passed them. Add ALL overlapping reservations; double
+        // counting a completed file is conservative and expires next scan.
+        const uint64_t limit = std::numeric_limits<int64_t>::max();
+        const uint64_t growth =
+            std::min(limit, pending_at_start) +
+            std::min(limit, physical_write_bytes_ - writes_at_start);
+        cached_disk_bytes_ = static_cast<int64_t>(
+            static_cast<uint64_t>(total) +
+            std::min(limit - static_cast<uint64_t>(total), growth));
+        cached_physical_write_bytes_ = physical_write_bytes_;
+        // Start the TTL after work completes: a slow scan must not expire
+        // its own result before the next admission can reuse it.
+        cached_disk_bytes_at_ = std::chrono::steady_clock::now();
+    }
+    return {};
 }
 
 tl::expected<BucketStorageBackend::PendingEviction, ErrorCode>
 BucketStorageBackend::PrepareEviction(
-    int64_t required_size, const std::vector<std::string>& write_keys) {
+    int64_t required_size, const std::vector<std::string>& write_keys,
+    uint64_t physical_write_size) {
+    if (bucket_backend_config_.max_physical_bytes > 0 &&
+        bucket_backend_config_.eviction_policy != BucketEvictionPolicy::NONE) {
+        auto refreshed = RefreshDiskBytesUsed();
+        if (!refreshed) return tl::make_unexpected(refreshed.error());
+    }
     PendingEviction result;
     SharedMutexLocker lock(&mutex_);
 
@@ -2923,6 +2965,12 @@ BucketStorageBackend::PrepareEviction(
     if (bucket_backend_config_.eviction_policy == BucketEvictionPolicy::NONE) {
         return result;
     }
+
+    // Reserve even a duplicate-only bucket: the existing idempotent path can
+    // still write a redundant file before discovering that no commit is needed.
+    result.physical_write_size = physical_write_size;
+    pending_physical_write_bytes_ += physical_write_size;
+    physical_write_bytes_ += physical_write_size;
 
     // Check actual disk space once before the loop. PrepareEviction only
     // removes metadata -- files are deleted later in FinalizeEviction -- so
@@ -2967,21 +3015,19 @@ BucketStorageBackend::PrepareEviction(
     uint64_t accumulated_freed_space = 0;
     const int64_t synthetic_required_size =
         write_keys.empty() ? required_size : 0;
-    // On-disk footprint of the incoming write (~required_size); 0 for
-    // watermark-driven eviction, which has no incoming write. Added to the
-    // physical check below so we free enough room for THIS write, not merely
-    // enough to bring current usage back under the cap.
-    const int64_t incoming_physical_size =
-        write_keys.empty() ? 0 : required_size;
-
     // Ground-truth physical usage of the offload directory (cached),
     // snapshotted once. As buckets are selected for eviction their files get
     // deleted in the later FinalizeEviction, so (physical_used_start -
     // accumulated_freed_space) projects the physical bytes that will remain
     // after this round.
+    const uint64_t growth =
+        physical_write_bytes_ - cached_physical_write_bytes_;
     const int64_t physical_used_start =
         bucket_backend_config_.max_physical_bytes > 0
-            ? ActualDiskBytesUsedLocked()
+            ? cached_disk_bytes_ +
+                  static_cast<int64_t>(std::min<uint64_t>(
+                      std::numeric_limits<int64_t>::max() - cached_disk_bytes_,
+                      growth))
             : 0;
     // True when the projected physical usage after this round — real disk usage
     // minus what we free here, plus the incoming write — would still exceed the
@@ -2989,8 +3035,7 @@ BucketStorageBackend::PrepareEviction(
     // post-loop "reject the write" test.
     const auto phys_over_cap = [&](uint64_t freed) {
         return bucket_backend_config_.max_physical_bytes > 0 &&
-               physical_used_start + incoming_physical_size -
-                       static_cast<int64_t>(freed) >
+               physical_used_start - static_cast<int64_t>(freed) >
                    bucket_backend_config_.max_physical_bytes;
     };
 
@@ -3064,7 +3109,10 @@ BucketStorageBackend::PrepareEviction(
     // rather than overrun the disk quota and get OOM-evicted.
     const bool phys_exceeded = phys_over_cap(accumulated_freed_space);
     pending_eviction_size_ += result.evicted_size;
-    if (!result.write_keys.empty() && (quota_exceeded || phys_exceeded)) {
+    if (!write_keys.empty() && (quota_exceeded || phys_exceeded)) {
+        // This reservation was never published outside mutex_ and no I/O
+        // started. Do not let rejected admissions poison the cached usage.
+        physical_write_bytes_ -= result.physical_write_size;
         RestorePreparedEvictionLocked(std::move(result));
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
@@ -3139,7 +3187,7 @@ void BucketStorageBackend::CommitPreparedEviction(
 
 void BucketStorageBackend::ReleasePreparedWrite(
     const PendingEviction& pending) {
-    if (pending.write_size == 0) {
+    if (pending.write_size == 0 && pending.physical_write_size == 0) {
         return;
     }
 
@@ -3149,6 +3197,8 @@ void BucketStorageBackend::ReleasePreparedWrite(
 
 void BucketStorageBackend::ReleasePreparedWriteLocked(
     const PendingEviction& pending) {
+    CHECK_GE(pending_physical_write_bytes_, pending.physical_write_size);
+    pending_physical_write_bytes_ -= pending.physical_write_size;
     CHECK_GE(pending_write_size_, pending.write_size);
     pending_write_size_ -= pending.write_size;
     for (const auto& key : pending.write_keys) {
@@ -3245,7 +3295,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
         // rescan rather than return the now-stale (higher) cached value.
         {
             SharedMutexLocker lock(&mutex_);
-            cached_disk_bytes_ = -1;
+            // Keep the old (conservative) value valid for an admission that
+            // already refreshed; the next refresh will correct the overcount.
+            cached_disk_bytes_at_ = {};
         }
     }
     if (cleanup_failed_count != 0) {

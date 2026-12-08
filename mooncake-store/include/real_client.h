@@ -1163,6 +1163,25 @@ class RealClient : public PyClient {
     std::unique_ptr<coro_rpc::coro_rpc_server> offload_rpc_server_;
     int offload_rpc_port_ = 0;
 
+    // Offloaded I/O outlives the RPC event-loop callback that submitted it.
+    // Close must drain these calls before stopping the server or releasing
+    // Client and its registered segments. Unlike a shared_mutex lock, this
+    // guard can be acquired and released on different coroutine threads.
+    class OffloadRpcGuard {
+       public:
+        explicit OffloadRpcGuard(RealClient &client);
+        ~OffloadRpcGuard();
+        OffloadRpcGuard(const OffloadRpcGuard &) = delete;
+        OffloadRpcGuard &operator=(const OffloadRpcGuard &) = delete;
+        explicit operator bool() const { return owner_ != nullptr; }
+
+       private:
+        RealClient *owner_ = nullptr;
+    };
+    std::mutex offload_rpc_mutex_;
+    std::condition_variable offload_rpc_cv_;
+    size_t offload_rpcs_in_flight_ = 0;
+
     // SSD prefetch (best-effort SSD->DRAM promotion on exist probes). Off
     // unless enable_ssd_prefetch is set in the config; knobs are read from
     // the config dict in setup_internal. See

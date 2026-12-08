@@ -2597,6 +2597,176 @@ TEST_F(StorageBackendTest, BucketReadGuard_MultipleGuardsSameBucket) {
 // Concurrent BatchLoad Tests (Lock-Free IO)
 //-----------------------------------------------------------------------------
 
+TEST_F(StorageBackendTest, BucketPhysicalScanDoesNotBlockReads) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig buckets;
+    buckets.eviction_policy = BucketEvictionPolicy::LRU;
+    buckets.max_total_size = 1 << 20;
+    buckets.max_physical_bytes = 1 << 20;
+    buckets.disk_scan_cache_ms = 0;
+    BucketStorageBackend backend(config, buckets);
+    ASSERT_TRUE(backend.Init());
+    std::string value(1024, 'r');
+    auto put = [&](const std::string& key) {
+        return backend.BatchOffload({{key, {{value.data(), value.size()}}}},
+                                    nullptr);
+    };
+    ASSERT_TRUE(put("readable"));
+
+    std::promise<void> scanning, resume;
+    auto resumed = resume.get_future().share();
+    backend.SetPhysicalDiskScanHookForTest([&] {
+        scanning.set_value();
+        resumed.wait();
+    });
+    auto writer = std::async(std::launch::async, [&] { return put("new"); });
+    const auto entered =
+        scanning.get_future().wait_for(std::chrono::seconds(5));
+    std::string restored(value.size(), '\0');
+    auto reader = std::async(std::launch::async, [&] {
+        std::unordered_map<std::string, Slice> slices{
+            {"readable", {restored.data(), restored.size()}}};
+        return backend.BatchLoad(slices);
+    });
+    const auto read_state = reader.wait_for(std::chrono::seconds(2));
+    // Always release the writer before assertions/future destructors, even
+    // against the old implementation whose read waits on the scanner's lock.
+    resume.set_value();
+    EXPECT_EQ(entered, std::future_status::ready);
+    EXPECT_EQ(read_state, std::future_status::ready);
+    EXPECT_TRUE(reader.get());
+    EXPECT_EQ(restored, value);
+    EXPECT_TRUE(writer.get());
+}
+
+TEST_F(StorageBackendTest, BucketPhysicalScanCacheStartsAfterCompletion) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig buckets;
+    buckets.eviction_policy = BucketEvictionPolicy::LRU;
+    buckets.max_total_size = 1 << 20;
+    buckets.max_physical_bytes = 1 << 20;
+    buckets.disk_scan_cache_ms = 500;
+    BucketStorageBackend backend(config, buckets);
+    ASSERT_TRUE(backend.Init());
+    int scans = 0;
+    backend.SetPhysicalDiskScanHookForTest([&] {
+        ++scans;
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    });
+    std::string value(128, 'c');
+    ASSERT_TRUE(backend.BatchOffload(
+        {{"first", {{value.data(), value.size()}}}}, nullptr));
+    ASSERT_TRUE(backend.BatchOffload(
+        {{"second", {{value.data(), value.size()}}}}, nullptr));
+    EXPECT_EQ(scans, 1);
+}
+
+TEST_F(StorageBackendTest, BucketPhysicalScanCachedWritesKeepHardCap) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig buckets;
+    buckets.eviction_policy = BucketEvictionPolicy::LRU;
+    buckets.max_total_size = 1 << 20;
+    buckets.max_physical_bytes = 20 * 1024;
+    buckets.disk_scan_cache_ms = 60000;
+    BucketStorageBackend backend(config, buckets);
+    ASSERT_TRUE(backend.Init());
+    std::string value(128, 'p');
+    auto put = [&](const std::string& key) {
+        return backend.BatchOffload({{key, {{value.data(), value.size()}}}},
+                                    nullptr);
+    };
+    ASSERT_TRUE(put("first"));
+    ASSERT_TRUE(put("second"));
+    // Each bucket uses a data block and a metadata block. A cached empty
+    // directory must not admit unlimited writes during its 60-second TTL.
+    EXPECT_FALSE(put("third"));
+    int64_t physical_bytes = 0;
+    for (const auto& entry : fs::directory_iterator(data_path)) {
+        struct stat st;
+        ASSERT_EQ(::stat(entry.path().c_str(), &st), 0);
+        physical_bytes += st.st_blocks * 512;
+    }
+    EXPECT_LE(physical_bytes, buckets.max_physical_bytes);
+    EXPECT_TRUE(backend.IsExist("first").value());
+    EXPECT_TRUE(backend.IsExist("second").value());
+}
+
+TEST_F(StorageBackendTest, BucketPhysicalScanFailurePreservesReadableData) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig buckets;
+    buckets.eviction_policy = BucketEvictionPolicy::LRU;
+    buckets.max_total_size = 1 << 20;
+    buckets.max_physical_bytes = 1 << 20;
+    buckets.disk_scan_cache_ms = 0;
+    BucketStorageBackend backend(config, buckets);
+    ASSERT_TRUE(backend.Init());
+    std::string value(128, 'f');
+    auto put = [&](const std::string& key) {
+        return backend.BatchOffload({{key, {{value.data(), value.size()}}}},
+                                    nullptr);
+    };
+    ASSERT_TRUE(put("saved"));
+    // ELOOP is deterministic even when the test runs as root. An unreadable
+    // entry must not be ignored when publishing a physical-usage snapshot.
+    fs::create_symlink("loop", fs::path(data_path) / "loop");
+    auto failed = put("unadmitted");
+    EXPECT_FALSE(failed);
+    fs::remove(fs::path(data_path) / "loop");
+    EXPECT_TRUE(put("retry"));
+    std::string restored(value.size(), '\0');
+    std::unordered_map<std::string, Slice> slices{
+        {"saved", {restored.data(), restored.size()}}};
+    EXPECT_TRUE(backend.BatchLoad(slices));
+    EXPECT_EQ(restored, value);
+}
+
+TEST_F(StorageBackendTest, BucketPhysicalScanConcurrentWritersKeepHardCap) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig buckets;
+    buckets.eviction_policy = BucketEvictionPolicy::LRU;
+    buckets.max_total_size = 1 << 20;
+    buckets.max_physical_bytes = 256 * 1024;
+    buckets.disk_scan_cache_ms = 60000;
+    BucketStorageBackend backend(config, buckets);
+    ASSERT_TRUE(backend.Init());
+    std::promise<void> start;
+    auto started = start.get_future().share();
+    std::vector<std::future<int>> writers;
+    for (int w = 0; w < 8; ++w) {
+        writers.push_back(std::async(std::launch::async, [&, w] {
+            started.wait();
+            std::string value(128, 'p');
+            int admitted = 0;
+            for (int i = 0; i < 8; ++i) {
+                auto key = std::to_string(w) + "-" + std::to_string(i);
+                admitted +=
+                    backend
+                        .BatchOffload({{key, {{value.data(), value.size()}}}},
+                                      nullptr)
+                        .has_value();
+            }
+            return admitted;
+        }));
+    }
+    start.set_value();
+    int admitted = 0;
+    for (auto& writer : writers) admitted += writer.get();
+    EXPECT_GT(admitted, 0);
+    EXPECT_LT(admitted, 64);
+    int64_t physical_bytes = 0;
+    for (const auto& entry : fs::directory_iterator(data_path)) {
+        struct stat st;
+        ASSERT_EQ(::stat(entry.path().c_str(), &st), 0);
+        physical_bytes += st.st_blocks * 512;
+    }
+    EXPECT_LE(physical_bytes, buckets.max_physical_bytes);
+}
+
 TEST_F(StorageBackendTest, BucketStorageBackend_ConcurrentReadsNoBlocking) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
