@@ -1,0 +1,242 @@
+"""DS Conductor query front end. Read-only validation of legacy Store tiers.
+
+No leases, mutations, raw token logging, or cache of Store lookup results.
+An incomplete lookup is an error and may never be used to issue a 429.
+"""
+import asyncio
+import hashlib
+import pickle
+import time
+from collections import Counter
+
+import aiohttp
+from aiohttp import web
+import msgpack
+
+GPU = "http://127.0.0.1:13333"
+import json,sys
+import zmq.asyncio
+from pathlib import Path
+from contextlib import suppress
+
+sources=json.loads(Path('/bundle/sources.json').read_text())
+workers={w.split('_')[0] for w in sources}
+last_seen={}
+invalid=set()
+
+async def relay(label, rank, source, target):
+    ctx=zmq.asyncio.Context.instance()
+    seq=None
+    with ctx.socket(zmq.SUB) as sub, ctx.socket(zmq.PUB) as pub:
+        sub.linger=pub.linger=0
+        sub.rcvhwm=pub.sndhwm=512
+        sub.setsockopt(zmq.SUBSCRIBE,b'kv-events')
+        pub.bind(target)
+        sub.connect(source)
+        while True:
+            topic,position,wire=await sub.recv_multipart()
+            try:
+                cur=int.from_bytes(position,'big')
+                require(topic==b'kv-events' and len(position)==8)
+                if seq is not None and cur!=seq+1:
+                    stats['sequence_gap']+=1
+                    invalid.add(label)
+                seq=cur
+                data=msgpack.unpackb(wire,strict_map_key=False)
+                require(data[2]==rank)
+                out=[]
+                for event in data[1]:
+                    kind=event['type']
+                    if kind=='AllBlocksCleared':
+                        out.append(event)
+                        continue
+                    require(kind in ('BlockStored','BlockRemoved'))
+                    if event.get('medium','').lower()=='cpu':
+                        continue
+                    require(event.get('medium','').lower()=='gpu' and event.get('group_idx')==8)
+                    if kind=='BlockStored':
+                        require(event.get('block_size')==128 and event.get('kv_cache_spec_kind')=='mla_attention')
+                    event['group_idx']=0
+                    out.append(event)
+                    stats[kind]+=1
+                data[1]=out
+                await pub.send_multipart([topic,position,msgpack.packb(data)])
+                last_seen[label]=time.monotonic()
+                stats['relayed']+=1
+            except Exception as e:
+                invalid.add(label)
+                stats['invalid_'+type(e).__name__]+=1
+
+def current():
+    return len(last_seen)==len(sources)==8 and not invalid and time.monotonic()-min(last_seen.values())<180
+
+async def feed(app):
+    tasks=[asyncio.create_task(relay(k,*v)) for k,v in sources.items()]
+    try:
+        yield
+    finally:
+        for task in tasks: task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+
+SIDE=sys.argv[1]
+require_side={'1214':(20706,'__SITE_1214_PREFIX__'),'1017':(20606,'__SITE_1017_PREFIX__')}
+port,PREFIX=require_side[SIDE]
+MODEL='deepseek-v4.1-flash-'+SIDE
+STORE=f'http://127.0.0.1:{port}/batch_query_keys?keys='
+BLOCK=128
+stats = Counter()
+slots = asyncio.Semaphore(4)
+
+
+def require(test):
+    if not test:
+        raise ValueError("invalid or incomplete result")
+
+
+def digest(value):
+    return hashlib.sha256(pickle.dumps(value, protocol=5)).digest()
+
+
+def chain(tokens, salt):
+    # Keep one token for sampling, even at the exact end of a block.
+    h = digest("0")
+    out = [None]
+    for i in range(0, len(tokens) - BLOCK, BLOCK):
+        extra = (("cache_salt", salt),) if i == 0 and salt else None
+        h = digest((h, tuple(tokens[i:i + BLOCK]), extra))
+        out.append(h.hex())
+    return out
+
+
+def key(h, group, r):
+    return f"{PREFIX}@model@tp_rank:{r}@pcp0@dcp{r}@pp_rank:0@group:{group}@{h}"
+
+
+def tier(row):
+    if row["ok"] is False:
+        require(row["error"] == "OBJECT_NOT_FOUND")
+        return 0
+    require(row["ok"] is True)
+    if row.get("values"):
+        return 2
+    require(row.get("local_disk_values") or row.get("disk_values"))
+    return 1
+
+
+async def probe(client, keys):
+    # Cap the URL length. Never send an empty or wildcard lookup.
+    for start in range(0, len(keys), 128):
+        batch = keys[start:start+128]
+        async with client.get(STORE + ",".join(batch), allow_redirects=False) as resp:
+            require(resp.status == 200)
+            payload = await resp.json(content_type=None)
+        require(payload["success"] is True and set(payload["data"]) == set(batch))
+        stats["master_keys"] += len(batch)
+        for k in batch:
+            yield tier(payload["data"][k])
+
+
+async def storage(client, hashes, start, end):
+    mem = disk = start
+    in_ram=True
+    keys=[key(hashes[k],0,0) for k in range(start+1,end+1)]
+    async for v in probe(client, keys):
+        if v==0:break
+        if v!=2:in_ram=False
+        if in_ram:mem+=1
+        disk+=1
+    return mem*BLOCK,disk*BLOCK
+
+
+async def query(client, raw):
+    require(current())
+    q = msgpack.unpackb(raw)
+    require(q["model"] == MODEL and q["tenant_id"] == "default" and q["block_size"] == BLOCK)
+    tokens, salt = q["token_ids"], q["cache_salt"]
+    require(type(tokens) is list and 0 < len(tokens) <= 1048576 and type(salt) is str and len(salt) <= 1024)
+    require(all(type(t) is int and 0 <= t <= 0xffffffff for t in tokens))
+    # Match lib/sidecar/vllm/src/convert.rs. This is the engine salt, including for GPU.
+    if salt:
+        salt = q["cache_salt"] = "dynamo-cache-salt:" + salt
+        raw = msgpack.packb(q)
+        stats["tenant_queries"] += 1
+    async with client.post(GPU + "/query", data=raw, headers={"Content-Type":"application/msgpack"}, allow_redirects=False) as r:
+        require(r.status == 200)
+        result = msgpack.unpackb(await r.read(), strict_map_key=False)
+    instances = result["instances"]
+    require(set(instances) == workers)
+    limit = ((len(tokens)-1)//BLOCK)*BLOCK
+    devices = {}
+    for name, inst in instances.items():
+        require(set(inst['rank_matches'])=={'0','1'})
+        for dp, row in inst['rank_matches'].items():
+            hit = row['device']
+            require(type(hit) is int and hit % BLOCK == 0 and 0 <= hit <= len(tokens))
+            devices[name,dp] = min(hit,limit)
+    hashes=chain(tokens,salt)
+    levels=sorted(set(devices.values()))
+    edges=levels+[limit]
+    spans={}
+    for i in range(len(levels)):
+        a,b=edges[i:i+2]
+        spans[a]=await storage(client,hashes,a//BLOCK,b//BLOCK)
+    for a,b in reversed(list(zip(levels[:-1],levels[1:]))):
+        spans[a]=tuple(spans[b][j] if x==b else x for j,x in enumerate(spans[a]))
+    for (name,dp),dev in devices.items():
+        mem,disk=spans[dev]
+        inst=instances[name]
+        inst['rank_matches'][dp]=dict(device=dev,cpu_local=dev,cpu_share=mem,disk=disk)
+        inst['dp'][dp]=disk
+    for inst in instances.values():
+        for k in ('device','cpu_local','cpu_share','disk'):
+            inst[k]=max(row[k] for row in inst['rank_matches'].values())
+        inst['longest_matched']=inst['disk']
+    stats['gpu_matches']+=bool(max(devices.values()))
+    stats['store_matches']+=int(any(v[1]>dev for dev,v in spans.items()))
+    stats["queried_tokens"]+=len(tokens)
+    stats["predicted_cached"]+=max(v[1] for v in spans.values())
+    stats["gpu_max_total"]+=max(devices.values())
+    stats['last_device']=max(devices.values())
+    stats['last_disk']=max(v[1] for v in spans.values())
+    stats['last_tokens']=len(tokens)
+    require(current())
+    return msgpack.packb(result)
+
+
+async def handle(req):
+    if slots.locked() or req.content_type != "application/msgpack":
+        stats["overload"] += 1
+        raise web.HTTPServiceUnavailable()
+    async with slots:
+        start = time.monotonic()
+        try:
+            async with asyncio.timeout(0.38):
+                data = await query(req.app[session_key], await req.read())
+        except Exception as exc:
+            stats["failed_" + type(exc).__name__] += 1
+            raise web.HTTPServiceUnavailable() from None
+        duration = int((time.monotonic()-start)*1000)
+        stats["max_ms"] = max(stats["max_ms"], duration)
+        stats["ms"] += duration
+        stats["ok"] += 1
+        return web.Response(body=data, content_type="application/msgpack")
+
+
+async def status(req):
+    return web.json_response(dict(stats,ready=current(),active=len(last_seen),invalid=len(invalid),oldest_s=round(time.monotonic()-min(last_seen.values()),1) if last_seen else None))
+
+
+session_key = web.AppKey("client", aiohttp.ClientSession)
+async def connections(app):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=0.25),
+            connector=aiohttp.TCPConnector(limit=8), trust_env=False) as session:
+        app[session_key] = session
+        yield
+
+
+if __name__ == "__main__":
+    app = web.Application(client_max_size=8 * 1024 * 1024)
+    app.cleanup_ctx.append(feed)
+    app.cleanup_ctx.append(connections)
+    app.add_routes([web.post("/query", handle), web.get("/status", status)])
+    web.run_app(app, host="127.0.0.1", port=13335, access_log=None)

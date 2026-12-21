@@ -15,6 +15,7 @@
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -23,6 +24,7 @@
 #include <utility>
 
 #include "conductor/prefixindex/hash_strategy.h"
+#include "conductor/prefixindex/layout_parser.h"
 
 namespace mooncake::conductor::kvevent {
 
@@ -766,6 +768,13 @@ bool HashesTaggedExtraKeys(const EngineVersionInfo& version) {
 // context's format applies instead.
 std::optional<prefixindex::VllmExtraKeyFormat> ExtraKeyFormatFor(
     const common::ServiceConfig& svc, const EngineVersionInfo* version) {
+    // Some deployed dev builds report 0.1.dev... despite using tagged salts.
+    // Opt in per model after checking the publisher's actual encoding.
+    const char* tagged_model = std::getenv("TOKMO_CONDUCTOR_TAGGED_MODEL");
+    if (svc.publisher_kind == common::PublisherKind::kVllm && tagged_model &&
+        svc.model_name == tagged_model && *tagged_model != '\0') {
+        return prefixindex::VllmExtraKeyFormat::kTagged;
+    }
     if (svc.publisher_kind != common::PublisherKind::kVllm || !version ||
         version->source != EngineVersionSource::kDetected) {
         return std::nullopt;
@@ -996,6 +1005,17 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     const std::string replay_endpoint = svc.replay_endpoint;
 
     auto layout = prefixindex::ResolveModelLayout(svc);
+    if (const char* spec = std::getenv("TOKMO_K31_DCP8_LAYOUT");
+        spec && svc.model_name == "kimi-k3.1-pro") {
+        auto producer = svc;
+        if (producer.publisher_kind == common::PublisherKind::kMooncake)
+            producer.publisher_kind = common::PublisherKind::kVllm;
+        if (auto error = prefixindex::ResolveVllmDeployment(producer, spec, &layout);
+            !error.empty()) return {false, "invalid K31 deployment: " + error};
+        layout.source = svc.publisher_kind == common::PublisherKind::kMooncake
+                        ? prefixindex::LayoutSource::kMooncake
+                        : prefixindex::LayoutSource::kVllm;
+    }
     if (layout.layout &&
         svc.publisher_kind == common::PublisherKind::kMooncake) {
         // The declaration identifies the engine's Store domain, whereas a
@@ -1427,7 +1447,8 @@ void EventManager::RegisterHttpHandlers() {
 
 bool EventManager::StartHTTPServer() {
     http_server_ = std::make_unique<coro_http::coro_http_server>(
-        /*thread_num=*/4, static_cast<unsigned short>(http_server_port_));
+        /*thread_num=*/4, static_cast<unsigned short>(http_server_port_),
+        std::getenv("TOKMO_CONDUCTOR_LOCAL_ONLY") ? "127.0.0.1" : "0.0.0.0");
     // Copied onto each connection at accept time.
     http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
     RegisterHttpHandlers();

@@ -1,0 +1,264 @@
+"""Conductor-compatible GLM query endpoint for 2xDP4, TP1.
+
+Consume loopback GPU events. Reconcile GLM partial checkpoints with the
+original live Mooncake Store via read-only exact-object probes.
+
+No leases, mutations, raw token logging, or cache of Store lookup results.
+An incomplete lookup is an error and may never be used to issue a 429.
+"""
+import asyncio
+import hashlib
+import pickle
+import time
+from collections import Counter
+
+import aiohttp
+from aiohttp import web
+import msgpack
+
+import zmq.asyncio
+from zmq.utils.monitor import parse_monitor_message
+
+STORE = "http://__SITE_GLM_HOST__:63343/batch_query_keys?keys="
+PREFIX = "__SITE_GLM_PREFIX__@tp_rank:0@pcp0@dcp0@pp_rank:0"
+MODEL = "glm-5.3-flash"
+BLOCK, PAGE, WINDOW = 256, 59, 8
+stats = Counter()
+slots = asyncio.Semaphore(4)
+
+
+def require(test):
+    if not test:
+        raise ValueError("invalid or incomplete result")
+
+
+def digest(value):
+    return hashlib.sha256(pickle.dumps(value, protocol=5)).digest()
+
+
+def chain(tokens, salt):
+    # Keep one token for sampling, even at the exact end of a block.
+    h = digest("vllm-none-hash")
+    out = [None]
+    for i in range(0, len(tokens) - BLOCK, BLOCK):
+        extra = (("cache_salt", salt),) if i == 0 and salt else None
+        h = digest((h, tuple(tokens[i:i + BLOCK]), extra))
+        out.append(h.hex())
+    return out
+
+
+def key(h, group):
+    return f"{PREFIX}@group:{group}@{h}"
+
+
+def tier(row):
+    if row["ok"] is False:
+        require(row["error"] == "OBJECT_NOT_FOUND")
+        return 0
+    require(row["ok"] is True)
+    if row.get("values"):
+        return 2
+    require(row.get("local_disk_values") or row.get("disk_values"))
+    return 1
+
+
+async def probe(client, keys):
+    # Cap the URL length. Never send an empty or wildcard lookup.
+    for start in range(0, len(keys), 40):
+        batch = keys[start:start+40]
+        async with client.get(STORE + ",".join(batch), allow_redirects=False) as resp:
+            require(resp.status == 200)
+            payload = await resp.json(content_type=None)
+        require(payload["success"] is True and set(payload["data"]) == set(batch))
+        stats["master_keys"] += len(batch)
+        for k in batch:
+            yield tier(payload["data"][k])
+
+
+async def storage(client, hashes, floor):
+    # Groups 0..2 store recurrent states, 3 stores MLA and 4 covers
+    # the last 2048 tokens. Only complete pages plus the last tail are loaded.
+    starts = range(floor+1, len(hashes))
+    hints = [key(hashes[i], 0) for i in starts]
+    present = [v async for v in probe(client, hints)]
+    ends = [i for i, hit in zip(starts, present, strict=True) if hit]
+    if not ends:
+        return 0, 0
+    keys = set()
+    proofs = {}
+    for i in ends:
+        need = [key(hashes[i], g) for g in range(4)]
+        need += [key(hashes[j], 3) for j in range(PAGE, i, PAGE)]
+        need += [key(hashes[j], 4) for j in range(max(1, i-WINDOW+1), i+1)]
+        proofs[i] = need
+        keys.update(need)
+        require(len(keys) <= 4096)
+    keys = sorted(keys)
+    values = [v async for v in probe(client, keys)]
+    found = dict(zip(keys, values, strict=True))
+    mem = disk = 0
+    for i, need in proofs.items():
+        valid = min(found[k] for k in need)
+        if valid >= 1:
+            disk = i * BLOCK
+        if valid == 2:
+            mem = i * BLOCK
+    return mem, disk
+
+
+class Rank:
+    def __init__(self, node, dp):
+        self.url = f"http://__SITE_GLM_HOST__:{28683 + 10 * node}"
+        self.dp = dp
+        self.port = 23130 + 10 * node + dp
+        self.connected = False
+        self.clear()
+
+    def clear(self):
+        self.groups = {i:set() for i in range(6)}
+        self.seq = None
+
+    def update(self, frames):
+        topic, sequence, raw = frames
+        seq = int.from_bytes(sequence, "big")
+        if self.seq is not None and seq != self.seq+1:
+            stats["gaps"] += 1
+            self.clear()
+        require(topic == b"kv-events" and len(sequence) == 8)
+        batch = msgpack.unpackb(raw, strict_map_key=False, raw=True)
+        require(batch[2] == self.dp)
+        for row in batch[1]:
+            kind = row[b"type"]
+            if kind == b"AllBlocksCleared":
+                self.clear()
+                continue
+            if row.get(b"medium") != b"GPU":
+                continue
+            group = row[b"group_idx"]
+            hashes = row[b"block_hashes"]
+            require(group in self.groups and all(type(v) is int for v in hashes))
+            if kind == b"BlockStored":
+                require(not hashes or row[b"block_size"] in (BLOCK, BLOCK*PAGE))
+                self.groups[group].update(hashes)
+            elif kind == b"BlockRemoved":
+                self.groups[group].difference_update(hashes)
+            else:
+                raise ValueError()
+            require(len(self.groups[group]) <= 250000)
+        self.seq = seq
+        stats["events"] += 1
+
+    async def read(self, ctx):
+        s = ctx.socket(zmq.SUB)
+        s.setsockopt(zmq.SUBSCRIBE, b"kv-events")
+        s.setsockopt(zmq.RCVHWM, 4096)
+        mon = s.get_monitor_socket(events=zmq.EVENT_ACCEPTED | zmq.EVENT_DISCONNECTED)
+        try:
+            # The engine uses PUB.connect for explicit IPv4 addresses.
+            s.bind(f"tcp://127.0.0.1:{self.port}")
+            poll = zmq.asyncio.Poller()
+            for sock in (s, mon):
+                poll.register(sock, zmq.POLLIN)
+            while True:
+                ready = dict(await poll.poll())
+                if mon in ready:
+                    self.clear()
+                    self.connected = parse_monitor_message(await mon.recv_multipart())["event"] == zmq.EVENT_ACCEPTED
+                    stats["connections"] += int(self.connected)
+                if s in ready:
+                    frames = await s.recv_multipart()
+                    if self.connected:
+                        try:
+                            self.update(frames)
+                        except Exception as exc:
+                            self.clear()
+                            stats["invalid_"+type(exc).__name__] += 1
+        finally:
+            self.connected = False
+            self.clear()
+            mon.close(linger=0)
+            s.close(linger=0)
+
+    def hit(self, blocks):
+        require(self.connected and self.seq is not None)
+        groups = self.groups
+        for i in range(len(blocks)-1, 0, -1):
+            if not all(blocks[i] in groups[g] for g in (0,1,2,3)):
+                continue
+            if not all(blocks[j] in groups[3] for j in range(PAGE, i, PAGE)):
+                continue
+            if all(h in groups[5] for h in blocks[max(1,i-WINDOW+1):i+1]):
+                return i * BLOCK
+        return 0
+
+
+ranks = [Rank(n, i) for n in range(2) for i in range(4)]
+
+
+async def query(client, raw):
+    q = msgpack.unpackb(raw)
+    require(q["model"] == MODEL and q["tenant_id"] == "default" and q["block_size"] == BLOCK)
+    tokens, salt = q["token_ids"], q["cache_salt"]
+    require(type(tokens) is list and 0 < len(tokens) <= 1048576 and type(salt) is str and len(salt) <= 1024)
+    require(all(type(t) is int and 0 <= t <= 0xffffffff for t in tokens))
+    hashes = chain(tokens, salt)
+    blocks = [None] + [int(h[-16:],16) for h in hashes[1:]]
+    devices = [rank.hit(blocks) for rank in ranks]
+    mem, disk = await storage(client, hashes, min(devices)//BLOCK)
+    stats["store_matches"] += bool(disk)
+    stats["gpu_matches"] += any(devices)
+    stats["prompt_tokens"] += len(tokens)
+    stats["best_hit"] += max(disk, *devices)
+    instances = {}
+    for rank, dev in zip(ranks, devices, strict=True):
+        require(rank.connected and rank.seq is not None)
+        inst = instances.setdefault(rank.url, {"rank_matches":{}})
+        inst["rank_matches"][str(rank.dp)] = dict(device=dev, cpu_local=dev, cpu_share=max(dev,mem), disk=max(dev,disk))
+    return msgpack.packb({"instances":instances})
+
+
+async def handle(req):
+    if slots.locked() or req.content_type != "application/msgpack":
+        stats["overload"] += 1
+        raise web.HTTPServiceUnavailable()
+    async with slots:
+        start = time.monotonic()
+        try:
+            async with asyncio.timeout(0.38):
+                data = await query(req.app[session_key], await req.read())
+        except Exception as exc:
+            stats["failed_" + type(exc).__name__] += 1
+            raise web.HTTPServiceUnavailable() from None
+        duration = int((time.monotonic()-start)*1000)
+        stats["max_ms"] = max(stats["max_ms"], duration)
+        stats["ms"] += duration
+        stats["ok"] += 1
+        return web.Response(body=data, content_type="application/msgpack")
+
+
+async def status(req):
+    return web.json_response(dict(stats, connected=sum(r.connected for r in ranks),
+        ready=sum(r.seq is not None for r in ranks), groups=[list(map(len,r.groups.values())) for r in ranks]))
+
+
+session_key = web.AppKey("client", aiohttp.ClientSession)
+async def connections(app):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=0.25),
+            connector=aiohttp.TCPConnector(limit=8), trust_env=False) as session:
+        app[session_key] = session
+        ctx = zmq.asyncio.Context()
+        tasks = [asyncio.create_task(r.read(ctx)) for r in ranks]
+        try:
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            ctx.destroy(linger=0)
+
+
+if __name__ == "__main__":
+    app = web.Application(client_max_size=8 * 1024 * 1024)
+    app.cleanup_ctx.append(connections)
+    app.add_routes([web.post("/query", handle), web.get("/status", status)])
+    web.run_app(app, host="127.0.0.1", port=13335, access_log=None)

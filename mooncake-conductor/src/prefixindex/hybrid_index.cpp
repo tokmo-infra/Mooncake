@@ -281,7 +281,8 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
             [](const auto& group) {
                 return group.required && group.match == MatchPolicy::kDense;
             });
-        if (dense != layout->groups.end()) {
+        if (dense != layout->groups.end() &&
+            dense->alignment_tokens >= dense->block_tokens) {
             const size_t first =
                 dense->block_tokens / layout->hash_unit_tokens - 1;
             // Dense recovery always needs its first physical block, even if
@@ -349,6 +350,8 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                 if (!group.required) continue;
                 const size_t stride = static_cast<size_t>(
                     group.block_tokens / layout->hash_unit_tokens);
+                const bool partial = group.match == MatchPolicy::kDense &&
+                                     group.alignment_tokens < group.block_tokens;
                 uint8_t dense = 0x0f;
                 std::array<size_t, 4> runs{};
                 const size_t window_blocks =
@@ -365,7 +368,7 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                         static_cast<int64_t>(i + 1) * layout->hash_unit_tokens;
                     uint8_t valid = 0;
                     uint8_t available = 0;
-                    if (group.match == MatchPolicy::kCheckpoint ||
+                    if (partial || group.match == MatchPolicy::kCheckpoint ||
                         (i + 1) % stride == 0) {
                         for (const auto& [domain, chain] : hashes) {
                             available |=
@@ -376,6 +379,9 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                     if (group.match == MatchPolicy::kCheckpoint) {
                         if (boundary % group.alignment_tokens == 0)
                             valid = available;
+                    } else if (partial && (i + 1) % stride != 0) {
+                        if (boundary % group.alignment_tokens == 0)
+                            valid = dense & available;
                     } else if ((i + 1) % stride == 0) {
                         if (group.match == MatchPolicy::kDense) {
                             dense &= available;
