@@ -1,0 +1,105 @@
+--- a/mooncake-store/include/master_service.h
++++ b/mooncake-store/include/master_service.h
+@@ -1771,9 +1771,11 @@
+
+     static bool HasCompletedMemoryCacheReplica(const ObjectMetadata& metadata);
+     static bool HasCompletedDiskCacheReplica(const ObjectMetadata& metadata);
+-    static void SyncCacheTotalAccounting(ObjectMetadata& metadata);
++    void SyncCacheTotalAccounting(ObjectMetadata& metadata);
++    void PublishReplicaTransitions(const ObjectMetadata& metadata,
++                                   bool memory, bool disk);
+     void RebuildCacheTotalAccounting();
+-    static void AccountCacheTotalRemoval(ObjectMetadata& metadata);
++    void AccountCacheTotalRemoval(ObjectMetadata& metadata);
+     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
+         ObjectMetadata& metadata,
+         const std::function<bool(const Replica&)>& pred_fn);
+@@ -2862,6 +2864,7 @@
+         drain_jobs_ GUARDED_BY(job_mutex_);
+
+     std::unique_ptr<KvEventPublisher> kv_event_publisher_;
++    bool kv_replica_events_{false};
+
+     static KvEventConfig BuildKvEventConfig(const MasterServiceConfig& config);
+     static std::string MediumForReplicaType(ReplicaType replica_type);
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -454,6 +454,12 @@
+     InitDfsAllocatorFromEnvironment(config);
+     kv_event_publisher_ =
+         std::make_unique<KvEventPublisher>(BuildKvEventConfig(config));
++    const char* replica_events = std::getenv("TOKMO_MC_REPLICA_EVENTS");
++    kv_replica_events_ = config.kv_events_emit_object_key && KvEventsEnabled() &&
++                         replica_events && std::string(replica_events) == "1";
++    if (kv_replica_events_) {
++        LOG(INFO) << "Per-tier KV events enabled for committed replicas";
++    }
+
+     if (enable_oplog_ && !cluster_id_.empty()) {
+ #ifdef STORE_USE_ETCD
+@@ -1725,10 +1731,33 @@
+     });
+ }
+
++// Compare completed replicas under the same shard lock as the accounting
++// update. A move between tiers can leave a key valid on both media.
++void MasterService::PublishReplicaTransitions(const ObjectMetadata& metadata,
++                                               bool memory, bool disk) {
++    if (!kv_replica_events_) return;
++    const auto publish = [&](bool before, bool after, const char* medium) {
++        if (before == after) return;
++        if (after) {
++            kv_event_publisher_->PublishStored(metadata.user_key, medium,
++                                               metadata.tenant_id,
++                                               metadata.group_id);
++        } else {
++            kv_event_publisher_->PublishRemoved(metadata.user_key, medium,
++                                                metadata.tenant_id,
++                                                metadata.group_id);
++        }
++    };
++    publish(metadata.memory_cache_total_accounted, memory, "cpu");
++    publish(metadata.disk_cache_total_accounted, disk, "disk");
++}
++
+ void MasterService::SyncCacheTotalAccounting(ObjectMetadata& metadata) {
+     const bool has_memory_cache_replica =
+         HasCompletedMemoryCacheReplica(metadata);
+     const bool has_disk_cache_replica = HasCompletedDiskCacheReplica(metadata);
++    PublishReplicaTransitions(metadata, has_memory_cache_replica,
++                              has_disk_cache_replica);
+
+     if (!metadata.memory_cache_total_accounted && has_memory_cache_replica) {
+         MasterMetricManager::instance().inc_mem_cache_nums();
+@@ -1749,6 +1778,7 @@
+ }
+
+ void MasterService::AccountCacheTotalRemoval(ObjectMetadata& metadata) {
++    PublishReplicaTransitions(metadata, false, false);
+     if (metadata.memory_cache_total_accounted) {
+         MasterMetricManager::instance().dec_mem_cache_nums();
+         metadata.memory_cache_total_accounted = false;
+@@ -13353,6 +13383,7 @@
+                                     ReplicaType replica_type,
+                                     const ObjectMetadata& metadata,
+                                     const TenantId& tenant_id) {
++    if (kv_replica_events_) return;
+     if (!kv_event_publisher_ || !kv_event_publisher_->enabled()) {
+         return;
+     }
+@@ -13368,6 +13399,7 @@
+                                      const std::string& medium,
+                                      const TenantId& tenant_id,
+                                      const std::string& group_id) {
++    if (kv_replica_events_) return;
+     if (!kv_event_publisher_ || !kv_event_publisher_->enabled()) {
+         return;
+     }
+@@ -13386,6 +13418,7 @@
+                                                const std::string& medium,
+                                                const ObjectMetadata& metadata,
+                                                const TenantId& tenant_id) {
++    if (kv_replica_events_) return;
+     (void)freed_bytes;
+     (void)medium;
+     if (!kv_event_publisher_ || !kv_event_publisher_->enabled()) {
