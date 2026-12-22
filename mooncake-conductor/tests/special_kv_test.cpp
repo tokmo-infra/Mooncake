@@ -838,6 +838,49 @@ Json::Value AscendDeployment(
     return root;
 }
 
+TEST(SpecialKVDeployment, KimiDcp8RequiresEveryRankAndPreservesPartialTails) {
+    auto service = Service(PublisherKind::kVllm);
+    service.model_name = "kimi-k3.1-pro";
+    service.block_size = 512;
+    auto declaration = AscendDeployment(false, "test-kimi");
+    declaration["format"] = "tokmo-dcp8-v1";
+    declaration["hash_unit_tokens"] = 512;
+    declaration["alignment_tokens"] = 512;
+    for (auto& group : declaration["groups"]) {
+        group["block_tokens"] = 24 * 512;
+        auto& prefixes = group["key_prefixes"];
+        prefixes.clear();
+        for (int rank = 0; rank < 8; ++rank) {
+            const auto id = std::to_string(rank);
+            prefixes.append(
+                "test-kimi@model@tp_rank:" + id + "@pcp0@dcp" + id +
+                "@pp_rank:0@group:" + group["group_idx"].asString() + "@");
+        }
+    }
+    SourceLayout binding;
+    auto resolve = [&] {
+        return ResolveVllmDeployment(service, declaration.toStyledString(),
+                                     &binding);
+    };
+    ASSERT_EQ(resolve(), "");
+    ASSERT_EQ(binding.layout->groups.size(), 2u);
+    for (const auto& group : binding.layout->groups) {
+        EXPECT_EQ(group.parts.size(), 8u);
+        EXPECT_EQ(group.block_tokens, 24 * 512);
+        EXPECT_EQ(group.alignment_tokens, 512);
+    }
+    service.model_name = "GLM-5.3-Flash";
+    EXPECT_FALSE(resolve().empty());
+    service.model_name = "kimi-k3.1-pro";
+    auto& prefixes = declaration["groups"][0]["key_prefixes"];
+    const auto last = prefixes[7];
+    prefixes[7] = prefixes[1];
+    EXPECT_FALSE(resolve().empty());
+    prefixes[7] = last;
+    prefixes.resize(7);
+    EXPECT_FALSE(resolve().empty());
+}
+
 class SpecialKVDeploymentFormats : public ::testing::TestWithParam<bool> {};
 
 TEST_P(SpecialKVDeploymentFormats, BindsOnlyAConsistentPhysicalModelNamespace) {
@@ -927,6 +970,43 @@ TEST_P(SpecialKVDeploymentFormats,
     EXPECT_FALSE(
         ResolveVllmDeployment(service, invalid.toStyledString(), &binding)
             .empty());
+}
+
+// Registration rollback may discard only a context nothing else uses: grouped
+// shared entries live in the context's HybridIndex, not in its blocks.
+TEST(SpecialKVDeployment, DiscardUnusedContextKeepsGroupedSharedEntries) {
+    PrefixCacheTable table;
+    bool created = false;
+    ASSERT_EQ(table.BindLayout(Context(), Profile(), Layout(), &created), "");
+    EXPECT_TRUE(created);
+    created = false;
+    ASSERT_EQ(table.BindLayout(Context(), Profile(), Layout(), &created), "");
+    EXPECT_FALSE(created);
+
+    ASSERT_EQ(table.StoreGrouped(Shared(1, 128, 0, "checkpoint")), "");
+    table.DiscardUnusedContext(Context());
+    EXPECT_EQ(table.GetGlobalView().context_count, 1);
+}
+
+// A store whose ZMQ client fails to start must not leave the context its layout
+// binding created, or a retry with another hash profile is rejected (#6140).
+TEST(SpecialKVDeployment, FailedStoreStartCreatesNoState) {
+    EventManager manager({}, 0);
+    auto store = Service(PublisherKind::kMooncake);
+    store.model_name = "GLM-5.3-Flash";
+    store.endpoint = "x";
+    const auto [inserted, error] =
+        kvevent::EventManagerTestPeer::Subscribe(manager, store);
+    ASSERT_FALSE(inserted);
+    EXPECT_NE(error.find("ZMQ client"), std::string::npos);
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 0);
+
+    auto retry = Service(PublisherKind::kMooncake);
+    retry.model_name = "GLM-5.3-Flash";
+    common::HashProfileConfig seeded{"vllm_v1", "sha256_cbor", "1", "low64_be"};
+    ASSERT_EQ(ResolveHashProfile(seeded, &retry.hash_profile), "");
+    EXPECT_TRUE(kvevent::EventManagerTestPeer::Subscribe(manager, retry).first);
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 1);
 }
 
 TEST(SpecialKVDeployment, UnrelatedStoreCannotInheritAnotherPoolsReadDomain) {

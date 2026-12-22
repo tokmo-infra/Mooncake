@@ -1,0 +1,168 @@
+"""K31 Conductor query front end. Read-only validation of legacy Store tiers.
+
+No leases, mutations, raw token logging, or cache of Store lookup results.
+An incomplete lookup is an error and may never be used to issue a 429.
+"""
+import asyncio
+import hashlib
+import pickle
+import time
+from collections import Counter
+
+import aiohttp
+from aiohttp import web
+import msgpack
+
+GPU = "http://127.0.0.1:13333"
+STORE = "http://127.0.0.1:20503/batch_query_keys?keys="
+PREFIX = "__SITE_K31_PREFIX__"
+MODEL = "kimi-k3.1-pro"
+BLOCK, PAGE = 512, 24
+stats = Counter()
+slots = asyncio.Semaphore(4)
+
+
+def require(test):
+    if not test:
+        raise ValueError("invalid or incomplete result")
+
+
+def digest(value):
+    return hashlib.sha256(pickle.dumps(value, protocol=5)).digest()
+
+
+def chain(tokens, salt):
+    # Keep one token for sampling, even at the exact end of a block.
+    h = digest("vllm-none-hash")
+    out = [None]
+    for i in range(0, len(tokens) - BLOCK, BLOCK):
+        extra = (("cache_salt", salt),) if i == 0 and salt else None
+        h = digest((h, tuple(tokens[i:i + BLOCK]), extra))
+        out.append(h.hex())
+    return out
+
+
+def key(h, group, r):
+    return f"{PREFIX}@model@tp_rank:{r}@pcp0@dcp{r}@pp_rank:0@group:{group}@{h}"
+
+
+def tier(row):
+    if row["ok"] is False:
+        require(row["error"] == "OBJECT_NOT_FOUND")
+        return 0
+    require(row["ok"] is True)
+    if row.get("values"):
+        return 2
+    require(row.get("local_disk_values") or row.get("disk_values"))
+    return 1
+
+
+async def probe(client, keys):
+    # Cap the URL length. Never send an empty or wildcard lookup.
+    for start in range(0, len(keys), 128):
+        batch = keys[start:start+128]
+        async with client.get(STORE + ",".join(batch), allow_redirects=False) as resp:
+            require(resp.status == 200)
+            payload = await resp.json(content_type=None)
+        require(payload["success"] is True and set(payload["data"]) == set(batch))
+        stats["master_keys"] += len(batch)
+        for k in batch:
+            yield tier(payload["data"][k])
+
+
+async def storage(client, hashes, floor):
+    # Checkpoint group 0, shard 0 is necessary but never sufficient. Verify
+    # all 8 shards in all 4 groups, plus every prior full MLA page.
+    candidates = [i for i in range(floor+1, len(hashes))]
+    hints = [key(hashes[i], 0, 0) for i in candidates]
+    present = [v async for v in probe(client, hints)]
+    ends = [i for i, hit in zip(candidates, present, strict=True) if hit]
+    if not ends:
+        return 0, 0
+    full = range(PAGE, ends[-1]+1, PAGE)
+    items = {(i, 3, r) for i in full for r in range(8)}
+    for i in ends:
+        items.update((i, g, r) for g in range(4) for r in range(8))
+        require(len(items) <= 2048)
+    items = sorted(items)
+    keys = [key(hashes[i], g, r) for i,g,r in items]
+    values = [v async for v in probe(client, keys)]
+    found = dict(zip(items, values, strict=True))
+    mem = disk = 0
+    next_full, dense = PAGE, 2
+    for i in ends:
+        while next_full <= i:
+            dense = min(dense, *(found[next_full,3,r] for r in range(8)))
+            next_full += PAGE
+        valid = min(dense, *(found[i,g,r] for g in range(4) for r in range(8)))
+        if valid >= 1:
+            disk = i * BLOCK
+        if valid == 2:
+            mem = i * BLOCK
+    return mem, disk
+
+
+async def query(client, raw):
+    q = msgpack.unpackb(raw)
+    require(q["model"] == MODEL and q["tenant_id"] == "default" and q["block_size"] == BLOCK)
+    tokens, salt = q["token_ids"], q["cache_salt"]
+    require(type(tokens) is list and 0 < len(tokens) <= 1048576 and type(salt) is str and len(salt) <= 1024)
+    require(all(type(t) is int and 0 <= t <= 0xffffffff for t in tokens))
+    async with client.post(GPU + "/query", data=raw, headers={"Content-Type":"application/msgpack"}, allow_redirects=False) as r:
+        require(r.status == 200)
+        result = msgpack.unpackb(await r.read(), strict_map_key=False)
+    instances = result["instances"]
+    require(set(instances) == {"p57", "p92"})
+    limit = ((len(tokens)-1)//BLOCK)*BLOCK
+    devices = {}
+    for name, inst in instances.items():
+        hit = inst["rank_matches"]["0"]["device"]
+        require(type(hit) is int and hit % BLOCK == 0 and 0 <= hit <= len(tokens))
+        devices[name] = min(hit, limit)
+    mem, disk = await storage(client, chain(tokens, salt), min(devices.values())//BLOCK)
+    stats["store_matches"] += bool(disk)
+    for name, inst in instances.items():
+        dev = devices[name]
+        stats[name + "_hit"] += bool(dev)
+        match = dict(device=dev, cpu_local=dev, cpu_share=max(dev,mem), disk=max(dev,disk))
+        inst.update(match)
+        inst.update(longest_matched=match["disk"], dp={"0":match["disk"]}, rank_matches={"0":match})
+    return msgpack.packb(result)
+
+
+async def handle(req):
+    if slots.locked() or req.content_type != "application/msgpack":
+        stats["overload"] += 1
+        raise web.HTTPServiceUnavailable()
+    async with slots:
+        start = time.monotonic()
+        try:
+            async with asyncio.timeout(0.38):
+                data = await query(req.app[session_key], await req.read())
+        except Exception as exc:
+            stats["failed_" + type(exc).__name__] += 1
+            raise web.HTTPServiceUnavailable() from None
+        duration = int((time.monotonic()-start)*1000)
+        stats["max_ms"] = max(stats["max_ms"], duration)
+        stats["ms"] += duration
+        stats["ok"] += 1
+        return web.Response(body=data, content_type="application/msgpack")
+
+
+async def status(req):
+    return web.json_response(dict(stats))
+
+
+session_key = web.AppKey("client", aiohttp.ClientSession)
+async def connections(app):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=0.25),
+            connector=aiohttp.TCPConnector(limit=8), trust_env=False) as session:
+        app[session_key] = session
+        yield
+
+
+if __name__ == "__main__":
+    app = web.Application(client_max_size=8 * 1024 * 1024)
+    app.cleanup_ctx.append(connections)
+    app.add_routes([web.post("/query", handle), web.get("/status", status)])
+    web.run_app(app, host="127.0.0.1", port=13335, access_log=None)

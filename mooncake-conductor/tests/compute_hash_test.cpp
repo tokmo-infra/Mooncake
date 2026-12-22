@@ -286,6 +286,16 @@ TEST(HashProfileResolver, RejectsMalformedSeedTextAndClearsOutput) {
     EXPECT_FALSE(ResolveHashProfile(SourceProfile(), nullptr).empty());
 }
 
+TEST(HashProfileResolver, MatchesVllmDefaultSeedExactly) {
+    for (const std::string seed :
+         {"vllm-none-hash ", " vllm-none-hash", "VLLM-NONE-HASH"}) {
+        SCOPED_TRACE(seed);
+        HashProfile resolved;
+        EXPECT_FALSE(
+            ResolveHashProfile(SourceProfile(seed), &resolved).empty());
+    }
+}
+
 TEST(HashProfileResolver, RejectsInvalidUtf8AndUnsupportedSelectors) {
     for (const std::string seed :
          {std::string("\xc0\xaf", 2), std::string("\xed\xa0\x80", 3)}) {
@@ -1039,6 +1049,60 @@ TEST(HashStrategy, RejectsUnsupportedDomainsAndInvalidNamespaceKeys) {
     EXPECT_EQ(CreateHashStrategy(sglang, nullptr, HashDomain::kSglangStorage,
                                  std::string("\xed\xa0\x80", 3)),
               nullptr);
+}
+
+TEST(HashStrategy, LazyHashChainPointersRemainStableAcrossGrowth) {
+    HashProfile sglang;
+    ASSERT_TRUE(ResolveHashProfile({.strategy = "sglang",
+                                    .algorithm = "sha256_raw",
+                                    .index_projection = "first64_be"},
+                                   &sglang)
+                    .empty());
+    HashProfile sglang_bigram;
+    ASSERT_TRUE(ResolveHashProfile({.strategy = "sglang_bigram",
+                                    .algorithm = "sha256_raw",
+                                    .index_projection = "first64_be"},
+                                   &sglang_bigram)
+                    .empty());
+
+    const ContextKey context{"tenant-a", "model-a", "", 16};
+    std::vector<int32_t> tokens(16 * 256 + 1);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<int32_t>(i + 1);
+    }
+
+    for (const auto& profile :
+         {ValidProfile(), ValidPickleProfile(), sglang, sglang_bigram}) {
+        SCOPED_TRACE(profile.strategy + ":" + profile.algorithm);
+        std::string error;
+        auto strategy = CreateHashStrategy(profile, &error);
+        ASSERT_NE(strategy, nullptr) << error;
+        auto chain =
+            strategy->CreateChain(context, tokens, std::nullopt, &error);
+        ASSERT_NE(chain, nullptr) << error;
+
+        const HashBlock* p0 = chain->At(0, &error);
+        ASSERT_NE(p0, nullptr) << error;
+        const HashBlock b0 = *p0;
+
+        const HashBlock* p63 = chain->At(63, &error);
+        ASSERT_NE(p63, nullptr) << error;
+        const HashBlock b63 = *p63;
+
+        const HashBlock* p64 = chain->At(64, &error);
+        ASSERT_NE(p64, nullptr) << error;
+        const HashBlock b64 = *p64;
+
+        const HashBlock* p200 = chain->At(200, &error);
+        ASSERT_NE(p200, nullptr) << error;
+
+        EXPECT_EQ(chain->At(0, &error), p0);
+        EXPECT_EQ(*p0, b0);
+        EXPECT_EQ(chain->At(63, &error), p63);
+        EXPECT_EQ(*p63, b63);
+        EXPECT_EQ(chain->At(64, &error), p64);
+        EXPECT_EQ(*p64, b64);
+    }
 }
 
 }  // namespace

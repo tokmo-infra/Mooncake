@@ -12,7 +12,11 @@
 #include <ylt/coro_http/coro_http_server.hpp>
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <regex>
@@ -20,6 +24,7 @@
 #include <utility>
 
 #include "conductor/prefixindex/hash_strategy.h"
+#include "conductor/prefixindex/layout_parser.h"
 
 namespace mooncake::conductor::kvevent {
 
@@ -363,7 +368,12 @@ bool ParseQueryMsgpackRequest(coro_http_request& req, coro_http_response& resp,
     const auto body = req.get_body();
     msgpack::object_handle handle;
     try {
-        handle = msgpack::unpack(body.data(), body.size());
+        // Borrow STR/BIN views directly from `body` instead of copying up to
+        // megabytes of token_ids into the msgpack zone; every field needed by
+        // `request` is copied out before `body` and `handle` leave scope.
+        handle = msgpack::unpack(body.data(), body.size(),
+                                 [](msgpack::type::object_type, std::size_t,
+                                    void*) { return true; });
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to decode query msgpack err=" << e.what();
         HttpValidationError(resp, "invalid_msgpack", "Invalid msgpack object");
@@ -443,10 +453,17 @@ bool ParseQueryMsgpackRequest(coro_http_request& req, coro_http_response& resp,
                     return false;
                 }
                 const size_t count = bin.size / sizeof(int32_t);
-                request->token_ids.reserve(count);
-                for (size_t t = 0; t < count; ++t) {
-                    request->token_ids.push_back(
-                        DecodeLeInt32(bin.ptr + t * sizeof(int32_t)));
+                request->token_ids.resize(count);
+                if constexpr (std::endian::native == std::endian::little) {
+                    if (bin.size > 0) {
+                        std::memcpy(request->token_ids.data(), bin.ptr,
+                                    bin.size);
+                    }
+                } else {
+                    for (size_t t = 0; t < count; ++t) {
+                        request->token_ids[t] =
+                            DecodeLeInt32(bin.ptr + t * sizeof(int32_t));
+                    }
                 }
             } else if (value.type == msgpack::type::ARRAY) {
                 const msgpack::object_array& array = value.via.array;
@@ -624,6 +641,18 @@ bool ParseServiceConfigRequest(const msgpack::object_map& body,
     return true;
 }
 
+void PackRankKey(MsgpackPacker& packer, int64_t rank) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), rank);
+    if (ec == std::errc{}) {
+        const uint32_t len = static_cast<uint32_t>(ptr - buf);
+        packer.pack_str(len);
+        packer.pack_str_body(buf, len);
+        return;
+    }
+    packer.pack(std::to_string(rank));
+}
+
 void PackCacheHitResult(MsgpackPacker& packer,
                         const prefixindex::CacheHitResult& result) {
     packer.pack_map(7);
@@ -634,13 +663,13 @@ void PackCacheHitResult(MsgpackPacker& packer,
     for (const auto& [rank, tokens] : result.dp) {
         // Rank keys keep their decimal-string form from the previous wire
         // contract.
-        packer.pack(std::to_string(rank));
+        PackRankKey(packer, rank);
         packer.pack(tokens);
     }
     packer.pack("rank_matches");
     packer.pack_map(static_cast<uint32_t>(result.rank_matches.size()));
     for (const auto& [rank, match] : result.rank_matches) {
-        packer.pack(std::to_string(rank));
+        PackRankKey(packer, rank);
         packer.pack_map(4);
         packer.pack("device");
         packer.pack(match.device);
@@ -739,6 +768,13 @@ bool HashesTaggedExtraKeys(const EngineVersionInfo& version) {
 // context's format applies instead.
 std::optional<prefixindex::VllmExtraKeyFormat> ExtraKeyFormatFor(
     const common::ServiceConfig& svc, const EngineVersionInfo* version) {
+    // Some deployed dev builds report 0.1.dev... despite using tagged salts.
+    // Opt in per model after checking the publisher's actual encoding.
+    const char* tagged_model = std::getenv("TOKMO_CONDUCTOR_TAGGED_MODEL");
+    if (svc.publisher_kind == common::PublisherKind::kVllm && tagged_model &&
+        svc.model_name == tagged_model && *tagged_model != '\0') {
+        return prefixindex::VllmExtraKeyFormat::kTagged;
+    }
     if (svc.publisher_kind != common::PublisherKind::kVllm || !version ||
         version->source != EngineVersionSource::kDetected) {
         return std::nullopt;
@@ -969,6 +1005,17 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     const std::string replay_endpoint = svc.replay_endpoint;
 
     auto layout = prefixindex::ResolveModelLayout(svc);
+    if (const char* spec = std::getenv("TOKMO_K31_DCP8_LAYOUT");
+        spec && svc.model_name == "kimi-k3.1-pro") {
+        auto producer = svc;
+        if (producer.publisher_kind == common::PublisherKind::kMooncake)
+            producer.publisher_kind = common::PublisherKind::kVllm;
+        if (auto error = prefixindex::ResolveVllmDeployment(producer, spec, &layout);
+            !error.empty()) return {false, "invalid K31 deployment: " + error};
+        layout.source = svc.publisher_kind == common::PublisherKind::kMooncake
+                        ? prefixindex::LayoutSource::kMooncake
+                        : prefixindex::LayoutSource::kVllm;
+    }
     if (layout.layout &&
         svc.publisher_kind == common::PublisherKind::kMooncake) {
         // The declaration identifies the engine's Store domain, whereas a
@@ -1005,6 +1052,7 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     }
 
     bool inserted_registration = false;
+    bool created_context = false;
     if (svc.publisher_kind == common::PublisherKind::kVllm ||
         svc.publisher_kind == common::PublisherKind::kSglang) {
         auto registration = RegistrationFromService(svc);
@@ -1017,11 +1065,12 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
                                registration_result.error};
         }
         inserted_registration = registration_result.inserted;
+        created_context = registration_result.created_context;
     } else {
         if (layout.layout) {
-            if (auto error =
-                    indexer_.BindLayout(ContextFromService(svc),
-                                        ProfileFromService(svc), layout.layout);
+            if (auto error = indexer_.BindLayout(
+                    ContextFromService(svc), ProfileFromService(svc),
+                    layout.layout, &created_context);
                 !error.empty()) {
                 return {false, "failed to bind cache layout: " + error};
             }
@@ -1037,13 +1086,18 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
 
     auto client = std::make_shared<zmq::ZMQClient>(zmq_config, handler);
     if (auto err = client->Start(); !err.empty()) {
+        std::string rollback_error;
         if (inserted_registration) {
-            const std::string rollback_error = indexer_.Unregister(
-                ContextFromService(svc), svc.instance_id, svc.dp_rank);
+            rollback_error = indexer_.Unregister(ContextFromService(svc),
+                                                 svc.instance_id, svc.dp_rank);
             if (!rollback_error.empty()) {
                 LOG(ERROR) << "Registration rollback failed service_key="
                            << svc_key << " error=" << rollback_error;
             }
+        }
+        // A stale context would reject a retry with another profile.
+        if (created_context && rollback_error.empty()) {
+            indexer_.DiscardUnusedContext(ContextFromService(svc));
         }
         return {false, "failed to start ZMQ client: " + err};
     }
@@ -1393,7 +1447,8 @@ void EventManager::RegisterHttpHandlers() {
 
 bool EventManager::StartHTTPServer() {
     http_server_ = std::make_unique<coro_http::coro_http_server>(
-        /*thread_num=*/4, static_cast<unsigned short>(http_server_port_));
+        /*thread_num=*/4, static_cast<unsigned short>(http_server_port_),
+        std::getenv("TOKMO_CONDUCTOR_LOCAL_ONLY") ? "127.0.0.1" : "0.0.0.0");
     // Copied onto each connection at accept time.
     http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
     RegisterHttpHandlers();

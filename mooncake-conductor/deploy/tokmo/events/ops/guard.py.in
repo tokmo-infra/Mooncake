@@ -1,0 +1,54 @@
+"""Keep a short readiness lease for the event-only Conductor endpoint."""
+import json,sys,time,subprocess as sp,os,re,threading,socket
+from pathlib import Path as P
+sys.path.insert(0,'ops')
+from fleet import inspect,get,run
+assert __debug__ and os.getuid()==0
+os.umask(0o022)
+out=P('health');out.mkdir(exist_ok=True);out.chmod(0o755)
+def cid(k):return P(k+'.id').read_text().strip()
+def alive(k):
+    c=inspect(cid(k))
+    assert c['State']['Running'] and not c['RestartCount']
+    return c['State']['StartedAt']
+def lease(ready,reason):
+    f=out/'new.json'
+    f.write_text(json.dumps(dict(ready=ready,reason=reason,at=time.time())))
+    f.chmod(0o444)
+    os.replace(f,out/'ready.json')
+failed=threading.Event()
+def observe(when):
+    with sp.Popen(['docker','logs','--follow','--since',when,cid('index')],stdout=sp.PIPE,stderr=sp.STDOUT) as l:
+        try:
+            for s in l.stdout:
+                if re.search(rb'Event gap detected|[Rr]etracted stale|marked stale|Rejected (Mooncake|vLLM|KV|vllm)|[Ff]ailed to (dispatch|decode|ingest|process)|[Dd]ropping.*event|^E[0-9]{8}|^F[0-9]{8}',s):
+                    failed.set()
+                    print('subscription invalid, requiring investigation',flush=True)
+                    break
+        finally:
+            failed.set()
+            l.terminate()
+def main():
+    lease(False,'starting')
+    ids={k:alive(k) for k in ['index','source','event']}
+    threading.Thread(target=observe,args=(ids['index'],),daemon=True).start()
+    time.sleep(2)
+    last=None
+    while True:
+        state='ready'
+        try:
+            if failed.is_set():state='index'
+            elif any(v!=alive(k)for k,v in ids.items()):state='generation'
+            else:
+                status=json.loads(get('127.0.0.1:13339/status'))
+                if not status.get('ready') or status.get('error') or time.time()-status.get('checked_ms',0)/1000>2.5:
+                    state='backfill_or_source'
+                elif not any('__SITE_NETWORK__57:21961' in x.replace(']','') and 'mooncake_conduc' in x and ('pid='+str(inspect(cid('index'))['State']['Pid'])+',')in x for x in run('ss','-Hntp','state','established','dport','=',':21961').splitlines()):
+                    state='relay'
+                elif any(get(f'__SITE_NETWORK__{i}:{p}/health') not in ('','OK','ok','{}') for i,p in [(57,21580),(92,22580)]):
+                    state='engine'
+        except Exception as exc:state=type(exc).__name__
+        if state!=last:print(state,int(time.time()),flush=True);last=state
+        lease(state=='ready',state)
+        time.sleep(1.5)
+if __name__=='__main__':main()

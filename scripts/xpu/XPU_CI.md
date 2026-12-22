@@ -78,20 +78,28 @@ Level Zero runtime is added to the Mooncake wheel.
 
 ## Trigger and revision binding
 
-After these workflows are available on upstream `main`, adding `run-e2e-ci`
-to a PR targeting `main` triggers the shared **E2E CI** entry point.
-It runs XPU alongside the existing ROCm,
-Ascend and other integration jobs; XPU is required, not an optional selection.
-The existing E2E label cleanup removes the label after the gate; add it again
-to rerun. Leaving the label attached does not trigger runs on later pushes.
-Execution permissions and hardware access are managed through GitHub settings,
-not custom workflow authorization logic.
+All E2E entry points delegate to the shared reusable workflow
+`.github/workflows/_e2e.yml`, which enforces upstream `main` workflow identity
+(`kvcache-ai/Mooncake` and `refs/heads/main`) and binds every job to an
+immutable 40-character `checkout_sha`:
 
-Alternatively dispatch **E2E CI**, supplying a full 40-character `pr_sha`
-to test a specific revision. `pr_number` alone does not select a PR revision.
-Without `pr_sha`, XPU tests the dispatch's commit. Label-triggered runs use
-the PR head SHA from the GitHub event.
-Fork PR heads are supported through their commit SHA.
+- **Scheduled `main` runs (`e2e-ci.yml`)**: Runs the four default platforms
+  (`cuda`, `rocm`, `ascend`, `xpu`) at 10:00, 14:00, and 19:00 UTC+8 when
+  `main`'s current commit has no passing top-level `E2E Gate` check run, with
+  `cancel-in-progress: false` and status updates on the `e2e-status` issue.
+- **PR comment trigger (`e2e-comment.yml`)**: A repository writer (Write,
+  Maintain, or Admin) posts a single-line comment `/e2e`, `/e2e all`,
+  `/e2e help`, or a target list such as `/e2e xpu`, `/e2e xpu-model` (opt-in
+  vLLM Store/PD model smoke), or `/e2e cuda xpu` on an open PR targeting `main`
+  or `release/**`. The trusted default-branch controller verifies live
+  permissions, pins the PR head SHA, and scopes cancellation per PR and target
+  set so orthogonal platform runs do not cancel each other.
+- **Manual dispatch (`e2e-ci.yml`)**: Dispatch **E2E CI** on upstream `main`
+  with `targets` (default `all`, or a comma/space-separated subset of `cuda`,
+  `cuda-classic`, `cuda-tent`, `store-rs`, `rocm`, `ascend`, `xpu`,
+  `xpu-model`, `hygon`), optional `pr_number`, and optional 40-character
+  `pr_sha`. Fork PR heads are supported through `pr_number` or their 40-character
+  commit SHA.
 
 The hosted builder receives that exact SHA. Hardware downloads its artifact
 by ID in the same run and verifies the API identity, run/attempt, ZIP digest,
@@ -102,28 +110,30 @@ sccache. Cache credentials are exported only for push/schedule builds without
 an external checkout revision; a read-only sccache setting is not a credential
 boundary for PR-controlled build code.
 
-The shared `E2E Gate` includes the XPU build and hardware job results using
-the existing gate policy. Cleanup failure fails the hardware job.
-Results are reported through the standard GitHub Actions job checks; there
-is no separately published `XPU Core` check or PR-head API lookup.
-The existing E2E concurrency policy cancels older runs for the same PR.
-Other platforms retain their existing jobs and gate policy.
+The shared `E2E Gate` validates every job against its selected target flags
+(selected platforms must report `success`; unselected platforms must report
+`skipped`, and selecting no targets fails closed). Cleanup failure fails the
+hardware job. Results are reported through GitHub Actions job checks and, for
+`/e2e` comment requests, summarized back on the PR.
 The normal hosted build remains independent and required by the
-existing PR CI gate. Nightly still builds only the XPU artifact, without
-running XPU hardware tests.
+existing PR CI gate. Nightly also exercises XPU core/Store verification by
+default (`run_xpu_integration: true`).
 
 ## Required coverage and diagnostics
 
 Core executes sequentially:
 
-- 19 platform cases, including foreign/interior USM, dma-buf export, and
-  same-/cross-device IPC and copies.
-- 7 XPU transport cases.
-- 114 engine cases: local copies, TCP/HP-TCP staging (tests explicitly disable
-  IPC for those paths), retry/routing, IPC lifetime/policies, and io_uring.
-- 10 real cross-process IPC/fallback cases, including permission-denied peers
-  and mapping cleanup after peer exit in both selection modes.
-- 1 C++ Store foreign-USM roundtrip with an in-process master.
+- All discovered `tent_xpu_platform_test` cases, including foreign/interior USM,
+  dma-buf export, and same-/cross-device IPC and copies.
+- All discovered `tent_xpu_transport_test` cases.
+- All discovered non-RDMA `tent_xpu_engine_test` cases: local copies, TCP/HP-TCP
+  staging (tests explicitly disable IPC for those paths), retry/routing, IPC
+  lifetime/policies, parallel submission, and io_uring.
+- All discovered `tent_xpu_ipc_process_test` cross-process IPC/fallback cases,
+  including permission-denied peers and mapping cleanup after peer exit in both
+  selection modes.
+- XPU Store cases in `pybind_client_test` (requiring at least
+  `RealClientTest.XpuDeviceBufferPutGetRoundTrips`) with an in-process master.
 - 1 existing Python Store tensor/registered-buffer roundtrip with a packaged
   local master.
 - Native EP on two ranks: eight fixed-seed rounds covering BF16/FP8,
@@ -132,11 +142,13 @@ Core executes sequentially:
   The existing script asserts native selection and must print its exact final
   completion record; missing rounds or zero-test execution fail.
 
-The **152 C++ cases** require exact GoogleTest identities and completed XML
-results. Ten parameter combinations that unconditionally skip because they
-are inapplicable are excluded *before* execution, with reasons in
-`selection.json`. No runtime skips are allowed. The eight direct-RDMA
-parameterizations are explicitly excluded; dma-buf export itself needs no NIC.
+Test inventories are discovered adaptively from the hashed build-time
+`--gtest_list_tests` manifests (verified against runtime `--gtest_list_tests`
+before execution), and every selected C++ case requires an exact GoogleTest
+identity and completed XML result. Known inapplicable parameter combinations and
+`XpuDirectRdmaTest` cases are excluded *before* execution, with reasons in
+`selection.json`. No runtime skips are allowed; dma-buf export itself needs no
+NIC.
 GDS, multi-node, more than two EP ranks, and vLLM are not claimed as coverage.
 
 Artifacts retain runner/container cleanup state, device/runtime identity,

@@ -51,8 +51,10 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
     auto positive = [](const Json::Value& value) {
         return value.isInt64() && value.asInt64() > 0;
     };
+    const bool dcp8 = root["format"] == "tokmo-dcp8-v1" &&
+                      service.model_name == "kimi-k3.1-pro";
     if (!root["format"].isString() ||
-        root["format"].asString() != "ascend-store-v1" ||
+        (!dcp8 && root["format"].asString() != "ascend-store-v1") ||
         !root["model_name"].isString() || !positive(root["hash_unit_tokens"]) ||
         root["hash_unit_tokens"].asInt64() != service.block_size ||
         !positive(root["alignment_tokens"]) ||
@@ -62,6 +64,7 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
         root["groups"].size() > 128)
         return "invalid deployment identity or geometry";
     const bool layerwise = root.isMember("object_key_format");
+    if (layerwise && dcp8) return "DCP8 requires whole object keys";
     if (layerwise && root["object_key_format"] != "mooncake-layerwise-v1")
         return "unsupported deployment object key format";
     auto layout = std::make_shared<CacheLayout>();
@@ -101,7 +104,9 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
         group.id = std::to_string(id);
         group.event_kind = item["kind"].asString();
         group.block_tokens = item["block_tokens"].asInt64();
-        group.alignment_tokens = group.block_tokens;
+        // Rank-local DCP8 keys include partial prompt tails. A dense
+        // partial key proves its endpoint only, never the whole page.
+        group.alignment_tokens = dcp8 ? layout->hash_unit_tokens : group.block_tokens;
         if (group.event_kind == "mamba") {
             if (item["mamba_cache_mode"] != "align")
                 return "only aligned KDA checkpoints are supported";
@@ -139,8 +144,12 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
             if (layerwise && !suffixes[part_id].isString())
                 return "invalid layerwise object suffix";
             const auto suffix = layerwise ? suffixes[part_id].asString() : "";
+            const auto rank = std::to_string(part_id);
             const bool valid_namespace =
-                layerwise
+                dcp8 ? (!declared_model.empty() && item["key_prefixes"].size() == 8 &&
+                        prefix == declared_model + "@model@tp_rank:" + rank +
+                                 "@pcp0@dcp" + rank + "@pp_rank:0@group:" + group.id + "@")
+                : layerwise
                     ? IsLayerwiseNamespace(
                           std::string_view(prefix).substr(separator + 1),
                           group.id, group.block_tokens) &&

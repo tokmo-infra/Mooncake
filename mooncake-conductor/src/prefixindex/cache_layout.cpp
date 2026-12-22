@@ -23,7 +23,7 @@ struct ModelAlias {
     size_t model;
 };
 
-constexpr std::array<ModelAlias, 8> kAliases{{
+constexpr std::array<ModelAlias, 9> kAliases{{
     {"deepseekv4", 0},
     {"deepseekv4flash", 0},
     {"deepseekv4pro", 0},
@@ -32,6 +32,7 @@ constexpr std::array<ModelAlias, 8> kAliases{{
     {"glm53", 3},
     {"glm53flash", 4},
     {"kimik3", 5},
+    {"kimik31pro", 5},
 }};
 
 std::string NormalizeModelName(std::string_view name) {

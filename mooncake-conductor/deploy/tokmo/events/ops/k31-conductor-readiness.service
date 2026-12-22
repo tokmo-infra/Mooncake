@@ -1,0 +1,15 @@
+[Unit]
+Description=K31 event index readiness monitor
+After=docker.service network-online.target
+Requires=docker.service
+[Service]
+Type=simple
+WorkingDirectory=/root/mc-evt-1816
+ExecStart=/usr/bin/python3 -IBu /root/mc-evt-1816/ops/guard.py
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+Restart=always
+RestartSec=4
+[Install]
+WantedBy=multi-user.target
