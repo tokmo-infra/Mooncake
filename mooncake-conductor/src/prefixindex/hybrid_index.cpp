@@ -350,8 +350,9 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                 if (!group.required) continue;
                 const size_t stride = static_cast<size_t>(
                     group.block_tokens / layout->hash_unit_tokens);
-                const bool partial = group.match == MatchPolicy::kDense &&
-                                     group.alignment_tokens < group.block_tokens;
+                const bool partial =
+                    group.match == MatchPolicy::kDense &&
+                    group.alignment_tokens < group.block_tokens;
                 uint8_t dense = 0x0f;
                 std::array<size_t, 4> runs{};
                 const size_t window_blocks =

@@ -106,7 +106,8 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
         group.block_tokens = item["block_tokens"].asInt64();
         // Rank-local DCP8 keys include partial prompt tails. A dense
         // partial key proves its endpoint only, never the whole page.
-        group.alignment_tokens = dcp8 ? layout->hash_unit_tokens : group.block_tokens;
+        group.alignment_tokens =
+            dcp8 ? layout->hash_unit_tokens : group.block_tokens;
         if (group.event_kind == "mamba") {
             if (item["mamba_cache_mode"] != "align")
                 return "only aligned KDA checkpoints are supported";
@@ -146,9 +147,11 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
             const auto suffix = layerwise ? suffixes[part_id].asString() : "";
             const auto rank = std::to_string(part_id);
             const bool valid_namespace =
-                dcp8 ? (!declared_model.empty() && item["key_prefixes"].size() == 8 &&
+                dcp8 ? (!declared_model.empty() &&
+                        item["key_prefixes"].size() == 8 &&
                         prefix == declared_model + "@model@tp_rank:" + rank +
-                                 "@pcp0@dcp" + rank + "@pp_rank:0@group:" + group.id + "@")
+                                      "@pcp0@dcp" + rank +
+                                      "@pp_rank:0@group:" + group.id + "@")
                 : layerwise
                     ? IsLayerwiseNamespace(
                           std::string_view(prefix).substr(separator + 1),

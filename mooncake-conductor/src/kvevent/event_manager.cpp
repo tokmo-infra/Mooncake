@@ -1010,11 +1010,13 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
         auto producer = svc;
         if (producer.publisher_kind == common::PublisherKind::kMooncake)
             producer.publisher_kind = common::PublisherKind::kVllm;
-        if (auto error = prefixindex::ResolveVllmDeployment(producer, spec, &layout);
-            !error.empty()) return {false, "invalid K31 deployment: " + error};
+        if (auto error =
+                prefixindex::ResolveVllmDeployment(producer, spec, &layout);
+            !error.empty())
+            return {false, "invalid K31 deployment: " + error};
         layout.source = svc.publisher_kind == common::PublisherKind::kMooncake
-                        ? prefixindex::LayoutSource::kMooncake
-                        : prefixindex::LayoutSource::kVllm;
+                            ? prefixindex::LayoutSource::kMooncake
+                            : prefixindex::LayoutSource::kVllm;
     }
     if (layout.layout &&
         svc.publisher_kind == common::PublisherKind::kMooncake) {

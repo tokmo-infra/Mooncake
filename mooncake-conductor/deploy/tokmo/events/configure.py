@@ -1,4 +1,5 @@
 """Render three Python files from private site settings into a new directory."""
+
 import json
 from pathlib import Path
 import sys

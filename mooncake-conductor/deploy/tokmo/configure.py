@@ -1,4 +1,5 @@
 """Render the exact production adapter sources with site-specific settings."""
+
 import json
 from pathlib import Path
 import sys
