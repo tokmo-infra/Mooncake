@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -967,8 +968,9 @@ struct DiskState {
         int64_t scanned_bytes = 0;
     };
     uint64_t physical_block_size = 0;
-    std::unordered_map<std::string, PendingPhysicalWrite>
-        pending_physical_writes;
+    using PhysicalWrites =
+        std::unordered_map<std::string, PendingPhysicalWrite>;
+    PhysicalWrites pending_physical_writes;
     // FIFO eviction index: bucket ids on this disk, ascending = oldest first.
     // buckets_ alone is not enough once buckets live on several disks, since
     // its begin() may point at a bucket on a different disk.
@@ -976,9 +978,23 @@ struct DiskState {
     // LRU eviction index: {last_access_ns, bucket_id} for buckets on this
     // disk. Maintained lazily; SelectEvictionCandidate() repairs stale entries.
     std::set<std::pair<int64_t, int64_t>> lru_index;
+    // Invalidate a scan if a writer finishes or files are deleted while
+    // the directory is being walked outside the metadata lock.
+    uint64_t physical_revision = 0;
     // Cached physical usage for this disk and when it was measured.
     int64_t cached_disk_bytes = -1;
     std::chrono::steady_clock::time_point cached_disk_bytes_at;
+
+    bool HasFreshPhysicalUsage(int64_t cache_ms) const {
+        return cached_disk_bytes >= 0 &&
+               std::chrono::steady_clock::now() - cached_disk_bytes_at <
+                   std::chrono::milliseconds(cache_ms);
+    }
+
+    void InvalidatePhysicalUsage() {
+        cached_disk_bytes = -1;
+        ++physical_revision;
+    }
 };
 
 class BucketStorageBackend : public StorageBackendInterface {
@@ -1473,12 +1489,12 @@ class BucketStorageBackend : public StorageBackendInterface {
      * max_physical_bytes is a per-disk cap: each root sits on its own device
      * (or its own emptyDir quota), so scanning and capping them together would
      * make one busy disk reject writes on an idle one.
-     * Result is cached for bucket_backend_config_.disk_scan_cache_ms to bound
-     * the scan cost regardless of offload rate. Caller must hold mutex_.
-     *
-     * @param disk_index The disk whose root is scanned.
+     * The caller serializes scans on this disk and releases mutex_ for I/O.
+     * Record bytes already visible for pending writes in the private copy so
+     * the same blocks are not charged again when the scan is published.
      */
-    int64_t ActualDiskBytesUsedLocked(int disk_index) const;
+    tl::expected<int64_t, ErrorCode> ScanDiskBytes(
+        int disk_index, DiskState::PhysicalWrites& pending) const;
 
     /**
      * @brief Phase 2 of eviction: delete persisted metadata for each evicted
@@ -1500,6 +1516,16 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     tl::expected<std::shared_ptr<StorageFile>, ErrorCode> GetFileInstance()
         const;
+
+    // Install before starting any offload operations under test.
+    void SetPhysicalDiskScanHookForTest(std::function<void()> hook) {
+        physical_disk_scan_hook_ = std::move(hook);
+    }
+
+    std::chrono::steady_clock::time_point PhysicalScanTimeForTest() const {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        return disks_.front().cached_disk_bytes_at;
+    }
 
     // Test-only: number of entries in the LRU eviction index, summed over
     // every disk.
@@ -1603,6 +1629,9 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     mutable SharedMutex mutex_;
     mutable Mutex iterator_mutex_;
+    // Fixed at construction. Never wait for a scan while holding mutex_.
+    std::deque<Mutex> disk_scan_mutexes_;
+    std::function<void()> physical_disk_scan_hook_;
     // Storage root of each disk. Populated by the constructor and normalised
     // by Init() under mutex_; never mutated afterwards, so the write and
     // delete paths can resolve file paths without holding the lock.

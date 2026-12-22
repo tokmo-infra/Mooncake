@@ -224,10 +224,11 @@ A single pre-allocated file (`kv_cache.data`) is shared by all objects. Space wi
 
 `last_access_ns_` is an atomic `int64_t` initialized to `steady_clock::now()` when a new bucket is committed and updated on every `BatchLoad` with relaxed ordering. Buckets recovered from disk on startup start with `last_access_ns_ == 0`, so unread recovered buckets are evicted before newly written or recently read buckets under LRU.
 
-- **Physical disk cap (`MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES`)**: A disk's `total_size_` is a *logical* per-instance byte counter (incremented on bucket write, decremented by the bucket's logical size on whole-bucket eviction), so it ignores filesystem block rounding. `MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES` (default `0` = disabled) adds a hard cap on real on-disk usage per disk directory, measured by `ActualDiskBytesUsedLocked()`:
+- **Physical disk cap (`MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES`)**: A disk's `total_size_` is a *logical* per-instance byte counter (incremented on bucket write, decremented by the bucket's logical size on whole-bucket eviction), so it ignores filesystem block rounding. `MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES` (default `0` = disabled) adds a hard cap on real on-disk usage per disk directory, measured by `ScanDiskBytes()`.
   - Scans the disk's `storage_path` with `std::filesystem::recursive_directory_iterator` and sums `stat.st_blocks * 512` (matching `du` and Kubernetes `emptyDir` `sizeLimit`, including block rounding and excluding sparse holes). Because `BucketStorageBackend` enforces one live client per directory via `flock`, each rank uses its own directory (or disk) and the physical cap bounds that rank's footprint.
-  - Cached for `MOONCAKE_OFFLOAD_BUCKET_DISK_SCAN_CACHE_MS` (default 500 ms; `<= 0` re-scans on every check), snapshotted once per `PrepareEviction` call under the metadata lock, and invalidated by `FinalizeEviction` after file deletion.
-  - Fails closed on scan or open errors (reports the cap as reached without caching a partial total).
+  - Each disk serializes its own scans. The directory walk runs outside the metadata lock so existing keys remain readable. A concurrent write completion or deletion invalidates the snapshot. Admission tries up to four scans on that disk before moving on.
+  - The cache interval starts after a successful scan. `MOONCAKE_OFFLOAD_BUCKET_DISK_SCAN_CACHE_MS` defaults to 500 ms. A non-positive value requires a fresh scan for each check. Pending writes reserve both data and metadata blocks. The scan credits blocks already visible on disk.
+  - Open, enumeration and stat failures prevent admission on the affected disk without evicting its contents. Files that have concurrently disappeared are skipped.
   - Independent of the logical quota; when both are set, a write must satisfy both and eviction continues until projected post-eviction usage is under both limits.
 
 #### OffsetAllocatorStorageBackend

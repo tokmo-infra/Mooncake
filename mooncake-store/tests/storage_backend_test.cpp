@@ -9296,6 +9296,218 @@ static StorageBackendInterface::EvictionHandler CountEvictions(size_t& count) {
     };
 }
 
+TEST_F(StorageBackendTest, BucketPhysicalScanDoesNotBlockReads) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig buckets;
+    buckets.eviction_policy = BucketEvictionPolicy::LRU;
+    buckets.max_total_size = 1 << 20;
+    buckets.max_physical_bytes = 1 << 20;
+    buckets.disk_scan_cache_ms = 0;
+    BucketStorageBackend backend(config, buckets);
+    ASSERT_TRUE(backend.Init());
+    std::string value(1024, 'r');
+    auto put = [&](const std::string& key) {
+        return backend.BatchOffload({{key, {{value.data(), value.size()}}}},
+                                    nullptr);
+    };
+    ASSERT_TRUE(put("readable"));
+
+    std::promise<void> scanning, resume;
+    auto resumed = resume.get_future().share();
+    backend.SetPhysicalDiskScanHookForTest([&] {
+        scanning.set_value();
+        resumed.wait();
+    });
+    auto writer = std::async(std::launch::async, [&] { return put("new"); });
+    const auto entered =
+        scanning.get_future().wait_for(std::chrono::seconds(5));
+    std::string restored(value.size(), '\0');
+    auto reader = std::async(std::launch::async, [&] {
+        std::unordered_map<std::string, Slice> slices{
+            {"readable", {restored.data(), restored.size()}}};
+        return backend.BatchLoad(slices);
+    });
+    const auto read_state = reader.wait_for(std::chrono::seconds(2));
+    // Always release the writer before assertions/future destructors, even
+    // against the old implementation whose read waits on the scanner's lock.
+    resume.set_value();
+    EXPECT_EQ(entered, std::future_status::ready);
+    EXPECT_EQ(read_state, std::future_status::ready);
+    EXPECT_TRUE(reader.get());
+    EXPECT_EQ(restored, value);
+    EXPECT_TRUE(writer.get());
+}
+
+TEST_F(StorageBackendTest, BucketPhysicalScanCacheStartsAfterCompletion) {
+    auto backend = MakePhysicalCapBackend(data_path, 4 * kMB, 60000);
+    ASSERT_TRUE(backend.Init());
+    int scans = 0;
+    std::chrono::steady_clock::time_point scanned;
+    backend.SetPhysicalDiskScanHookForTest([&] {
+        ++scans;
+        scanned = std::chrono::steady_clock::now();
+    });
+    ASSERT_TRUE(OffloadOneKey(backend, "first", 128));
+    ASSERT_TRUE(OffloadOneKey(backend, "second", 128));
+    EXPECT_EQ(scans, 1);
+    EXPECT_GE(backend.PhysicalScanTimeForTest(), scanned);
+}
+
+TEST_F(StorageBackendTest, BucketPhysicalScanFailurePreservesReadableData) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig buckets;
+    buckets.eviction_policy = BucketEvictionPolicy::LRU;
+    buckets.max_total_size = 1 << 20;
+    buckets.max_physical_bytes = 1 << 20;
+    buckets.disk_scan_cache_ms = 0;
+    BucketStorageBackend backend(config, buckets);
+    ASSERT_TRUE(backend.Init());
+    std::string value(128, 'f');
+    auto put = [&](const std::string& key) {
+        return backend.BatchOffload({{key, {{value.data(), value.size()}}}},
+                                    nullptr);
+    };
+    ASSERT_TRUE(put("saved"));
+    // ELOOP is deterministic even when the test runs as root. An unreadable
+    // entry must not be ignored when publishing a physical-usage snapshot.
+    fs::create_symlink("loop", fs::path(data_path) / "loop");
+    auto failed = put("unadmitted");
+    EXPECT_FALSE(failed);
+    fs::remove(fs::path(data_path) / "loop");
+    EXPECT_TRUE(put("retry"));
+    std::string restored(value.size(), '\0');
+    std::unordered_map<std::string, Slice> slices{
+        {"saved", {restored.data(), restored.size()}}};
+    EXPECT_TRUE(backend.BatchLoad(slices));
+    EXPECT_EQ(restored, value);
+}
+
+TEST_F(StorageBackendTest, BucketPhysicalScanTriesNextDiskOnFailure) {
+    const auto first = fs::path(data_path) / "d0";
+    const auto second = fs::path(data_path) / "d1";
+    fs::create_directories(first);
+    fs::create_directories(second);
+    auto backend =
+        MakePhysicalCapBackend(first.string() + "," + second.string(), 4 * kMB);
+    ASSERT_TRUE(backend.Init());
+    fs::create_symlink("loop", first / "loop");
+    auto result = OffloadOneKey(backend, "other-disk", 1024);
+    fs::remove(first / "loop");
+    ASSERT_TRUE(result);
+    EXPECT_EQ(CountMetaFiles(first.string()), 0);
+    EXPECT_EQ(CountMetaFiles(second.string()), 1);
+    ASSERT_TRUE(OffloadOneKey(backend, "recovered-disk", 1024));
+    EXPECT_EQ(CountMetaFiles(first.string()), 1);
+    EXPECT_EQ(CountMetaFiles(second.string()), 1);
+}
+
+TEST_F(StorageBackendTest, BucketPhysicalScanDuplicateKeepsCachedUsage) {
+    auto backend = MakePhysicalCapBackend(data_path, 4 * kMB, 60000);
+    ASSERT_TRUE(backend.Init());
+    int scans = 0;
+    backend.SetPhysicalDiskScanHookForTest([&] { ++scans; });
+    ASSERT_TRUE(OffloadOneKey(backend, "same", 1024));
+    ASSERT_TRUE(OffloadOneKey(backend, "same", 1024));
+    ASSERT_TRUE(OffloadOneKey(backend, "another", 1024));
+    EXPECT_EQ(CountMetaFiles(data_path), 2);
+    EXPECT_EQ(scans, 1);
+}
+
+TEST_F(StorageBackendTest, BucketPhysicalScanConcurrentWritersKeepHardCap) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig buckets;
+    buckets.eviction_policy = BucketEvictionPolicy::LRU;
+    buckets.max_total_size = 1 << 20;
+    buckets.max_physical_bytes = 256 * 1024;
+    buckets.disk_scan_cache_ms = 60000;
+    BucketStorageBackend backend(config, buckets);
+    ASSERT_TRUE(backend.Init());
+    std::promise<void> start;
+    auto started = start.get_future().share();
+    std::vector<std::future<int>> writers;
+    for (int w = 0; w < 8; ++w) {
+        writers.push_back(std::async(std::launch::async, [&, w] {
+            started.wait();
+            std::string value(128, 'p');
+            int admitted = 0;
+            for (int i = 0; i < 8; ++i) {
+                auto key = std::to_string(w) + "-" + std::to_string(i);
+                admitted +=
+                    backend
+                        .BatchOffload({{key, {{value.data(), value.size()}}}},
+                                      nullptr)
+                        .has_value();
+            }
+            return admitted;
+        }));
+    }
+    start.set_value();
+    int admitted = 0;
+    for (auto& writer : writers) admitted += writer.get();
+    EXPECT_GT(admitted, 0);
+    EXPECT_LT(admitted, 64);
+    int64_t physical_bytes = 0;
+    for (const auto& entry : fs::directory_iterator(data_path)) {
+        struct stat st;
+        ASSERT_EQ(::stat(entry.path().c_str(), &st), 0);
+        physical_bytes += st.st_blocks * 512;
+    }
+    EXPECT_LE(physical_bytes, buckets.max_physical_bytes);
+}
+
+TEST_F(StorageBackendTest, BucketPhysicalScanRetriesAfterConcurrentCommit) {
+    auto backend = MakePhysicalCapBackend(data_path, 6 * kMB);
+    ASSERT_TRUE(backend.Init());
+    std::promise<void> entered, publish, scanned, release;
+    auto gate = publish.get_future();
+    auto resume = release.get_future();
+    std::atomic<int> scans{0};
+    backend.SetPhysicalDiskScanHookForTest([&] {
+        if (++scans == 2) {
+            scanned.set_value();
+            resume.wait();
+        }
+    });
+    // Hold the first writer after admission but before it writes the payload.
+    const std::string data(4 * kMB, 'x');
+    auto first = std::async(std::launch::async, [&] {
+        return backend.OffloadStream(
+            "first", data.size(),
+            [&](int fd, uint64_t offset,
+                uint64_t size) -> tl::expected<void, ErrorCode> {
+                entered.set_value();
+                gate.wait();
+                if (pwrite(fd, data.data(), size, offset) !=
+                    static_cast<ssize_t>(size)) {
+                    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                }
+                return {};
+            },
+            AcceptAll);
+    });
+    const auto timeout = std::chrono::seconds(5);
+    const auto ready = std::future_status::ready;
+    const auto writing = entered.get_future().wait_for(timeout);
+    auto second = std::async(std::launch::async, [&] {
+        return OffloadOneKey(backend, "second", 4 * kMB);
+    });
+    const auto paused = scanned.get_future().wait_for(timeout);
+    publish.set_value();
+    const auto committed = first.wait_for(timeout);
+    release.set_value();
+    ASSERT_TRUE(first.get());
+    ASSERT_TRUE(second.get());
+    ASSERT_EQ(writing, ready);
+    ASSERT_EQ(paused, ready);
+    EXPECT_EQ(committed, ready);
+    EXPECT_GE(scans.load(), 3);
+    EXPECT_FALSE(backend.IsExist("first").value());
+    EXPECT_TRUE(backend.IsExist("second").value());
+}
+
 TEST_F(StorageBackendTest, OffloadWritePhysicalCapCountsPendingWriters) {
     auto backend = MakePhysicalCapBackend(data_path, 56 * kKB);
     ASSERT_TRUE(backend.Init());
