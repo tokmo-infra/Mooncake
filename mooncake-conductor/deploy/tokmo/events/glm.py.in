@@ -179,8 +179,11 @@ class Rank:
             mon.close(linger=0)
             s.close(linger=0)
 
+    def ready(self):
+        return self.connected and not self.invalid and self.seq is not None
+
     def hit(self, blocks):
-        require(self.connected and self.seq is not None)
+        require(self.ready())
         groups = self.groups
         for i in range(len(blocks)-1, 0, -1):
             if not all(blocks[i] in groups[g] for g in (0,1,2,3)):
@@ -203,15 +206,19 @@ async def query(client, raw):
     require(all(type(t) is int and 0 <= t <= 0xffffffff for t in tokens))
     hashes = chain(tokens, salt)
     blocks = [None] + [int(h[-16:],16) for h in hashes[1:]]
-    devices = [rank.hit(blocks) for rank in ranks]
+    # A draining DP group must not mask the remaining subscribers.
+    matches = [(rank, rank.hit(blocks)) for rank in ranks if rank.ready()]
+    require(matches)
+    devices = [hit for _, hit in matches]
     mem, disk = await storage(client, hashes, min(devices)//BLOCK)
     stats["store_matches"] += bool(disk)
     stats["gpu_matches"] += any(devices)
     stats["prompt_tokens"] += len(tokens)
     stats["best_hit"] += max(disk, *devices)
     instances = {}
-    for rank, dev in zip(ranks, devices, strict=True):
-        require(rank.connected and rank.seq is not None and not rank.invalid)
+    for rank, dev in matches:
+        # The Store lookup above can yield to a disconnect or a sequence gap.
+        require(rank.ready())
         inst = instances.setdefault(rank.url, {"rank_matches":{}})
         inst["rank_matches"][str(rank.dp)] = dict(device=dev, cpu_local=dev, cpu_share=max(dev,mem), disk=max(dev,disk))
     return msgpack.packb({"instances":instances})
@@ -254,7 +261,7 @@ async def handle(req):
 
 async def status(req):
     return web.json_response(dict(stats, pool=dict(view.counts), inflight=inflight, connected=sum(r.connected for r in ranks),
-        ready=sum(r.seq is not None and not r.invalid for r in ranks), groups=[list(map(len,r.groups.values())) for r in ranks]))
+        ready=sum(r.ready() for r in ranks), groups=[list(map(len,r.groups.values())) for r in ranks]))
 
 
 session_key = web.AppKey("client", aiohttp.ClientSession)

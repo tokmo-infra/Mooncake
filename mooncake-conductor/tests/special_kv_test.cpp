@@ -838,6 +838,49 @@ Json::Value AscendDeployment(
     return root;
 }
 
+TEST(SpecialKVDeployment, KimiDcp8RequiresEveryRankAndPreservesPartialTails) {
+    auto service = Service(PublisherKind::kVllm);
+    service.model_name = "kimi-k3.1-pro";
+    service.block_size = 512;
+    auto declaration = AscendDeployment(false, "test-kimi");
+    declaration["format"] = "tokmo-dcp8-v1";
+    declaration["hash_unit_tokens"] = 512;
+    declaration["alignment_tokens"] = 512;
+    for (auto& group : declaration["groups"]) {
+        group["block_tokens"] = 24 * 512;
+        auto& prefixes = group["key_prefixes"];
+        prefixes.clear();
+        for (int rank = 0; rank < 8; ++rank) {
+            const auto id = std::to_string(rank);
+            prefixes.append(
+                "test-kimi@model@tp_rank:" + id + "@pcp0@dcp" + id +
+                "@pp_rank:0@group:" + group["group_idx"].asString() + "@");
+        }
+    }
+    SourceLayout binding;
+    auto resolve = [&] {
+        return ResolveVllmDeployment(service, declaration.toStyledString(),
+                                     &binding);
+    };
+    ASSERT_EQ(resolve(), "");
+    ASSERT_EQ(binding.layout->groups.size(), 2u);
+    for (const auto& group : binding.layout->groups) {
+        EXPECT_EQ(group.parts.size(), 8u);
+        EXPECT_EQ(group.block_tokens, 24 * 512);
+        EXPECT_EQ(group.alignment_tokens, 512);
+    }
+    service.model_name = "GLM-5.3-Flash";
+    EXPECT_FALSE(resolve().empty());
+    service.model_name = "kimi-k3.1-pro";
+    auto& prefixes = declaration["groups"][0]["key_prefixes"];
+    const auto last = prefixes[7];
+    prefixes[7] = prefixes[1];
+    EXPECT_FALSE(resolve().empty());
+    prefixes[7] = last;
+    prefixes.resize(7);
+    EXPECT_FALSE(resolve().empty());
+}
+
 class SpecialKVDeploymentFormats : public ::testing::TestWithParam<bool> {};
 
 TEST_P(SpecialKVDeploymentFormats, BindsOnlyAConsistentPhysicalModelNamespace) {

@@ -8,4 +8,6 @@ Use Python 3.11 or later with aiohttp, pyzmq and msgpack. Run `python3 configure
 
 The DS and GLM adapters query the local replica index first. An unhealthy index triggers a bounded lookup against the same Store. Invalid GPU state or a failed lookup must not generate a speculative rejection. Monitor readiness, sequence errors, event_keys, index_fallback and master_keys. A disconnected or gapped reader requires a fresh, consistent stream before it can serve again. Restore the previous adapter and its matching worker mapping if necessary.
 
-Run `python3 -B test_store.py -v` next to the built library to check tier transitions, loss detection, direct event hits and fallback.
+During a GLM rollout, drain the group's routing candidates before stopping its publishers. Lookups omit unavailable ranks and return HTTP 503 when none are ready. A missing candidate must still trigger the router's fallback.
+
+Run `python3 -B -m unittest -v test_store test_glm_readiness` next to the built library to check tier transitions, loss detection, direct event hits, fallback and partial GLM availability.
